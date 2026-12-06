@@ -1,0 +1,31 @@
+name: 派工台 Projects 预检
+on:
+  workflow_dispatch:
+    inputs:
+      expected_project:
+        description: 可选，确认凭据能读到的开放 Project 编号
+        type: string
+        required: false
+permissions:
+  contents: read
+jobs:
+  preview:
+    if: github.repository == 'AUTO-MAS-Project/AUTO-MAS-Workdata' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: node --test scripts/projects-preview.test.mjs
+      - name: 只读核对 GitHub 组织 Projects 和飞书目标索引
+        env:
+          GH_PROJECTS_READ_TOKEN: ${{ secrets.GH_PROJECTS_READ_TOKEN }}
+          GH_EXPECTED_PROJECT: ${{ inputs.expected_project }}
+          FEISHU_CHECK_TARGET: 'true'
+          FEISHU_BASE_HOST: ${{ vars.FEISHU_BASE_HOST }}
+          FEISHU_APP_ID: ${{ vars.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_BASE_TOKEN: ${{ secrets.FEISHU_BASE_TOKEN }}
+          FEISHU_INDEX_TABLE_ID: ${{ secrets.FEISHU_INDEX_TABLE_ID }}
+        run: node scripts/projects-preview.mjs
