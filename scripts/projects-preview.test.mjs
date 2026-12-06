@@ -57,3 +57,47 @@ test('redacted cards and partial GraphQL errors fail closed',async()=>{
  await assert.rejects(query('query',{}),e=>/完整数据/.test(e.message)&&!e.message.includes('private detail'));
  assert.throws(()=>githubGraphql(undefined),/缺少 GH_PROJECTS_READ_TOKEN/);
 });
+
+test('targeted preview queries only the selected board while full preview fails on a redacted board',async()=>{
+ const good={...project,id:'good',number:6};
+ const hidden={...project,id:'hidden',number:7};
+ const calls=[];
+ const query=(q,v)=>{
+  if(q.includes('projectV2(number:')){
+   calls.push('target:'+v.number);
+   return {organization:{login:'AUTO-MAS-Project',projectV2:v.number===6?good:hidden}};
+  }
+  if(q.includes('projectsV2(')){
+   calls.push('list');
+   return {organization:{login:'AUTO-MAS-Project',projectsV2:page([good,hidden])}};
+  }
+  if(q.includes('items(')){
+   calls.push('cards:'+v.id);
+   return {node:{id:v.id,items:v.id==='good'?page([card('A')]):page([{id:'redacted',type:'REDACTED',content:null}])}};
+  }
+  calls.push('issue:'+v.id);
+  return {node:issue(v.id)};
+ };
+ const out=await snapshot(query,{expectedProject:'6'});
+ assert.equal(out[0].tasks[0].id,'A');
+ assert.deepEqual(calls.splice(0),['target:6','cards:good','issue:A']);
+ await assert.rejects(snapshot(query),/不可见/);
+ assert.deepEqual(calls.splice(0),['list','cards:good','issue:A','cards:hidden']);
+ await assert.rejects(snapshot(query,{expectedProject:'7'}),/不可见/);
+ assert.deepEqual(calls,['target:7','cards:hidden']);
+});
+
+test('targeted preview rejects missing, closed or invalid targets before reading cards',async()=>{
+ for(const projectV2 of [null,{...project,closed:true},{...project,number:8}]){
+  const queries=[];
+  await assert.rejects(snapshot(q=>{
+   queries.push(q);
+   return {organization:{login:'AUTO-MAS-Project',projectV2}};
+  },{expectedProject:'6'}),/指定的开放项目/);
+  assert.equal(queries.length,1);
+  assert.match(queries[0],/projectV2\(number:/);
+ }
+ for(const expectedProject of ['0','6x','2147483648']){
+  await assert.rejects(snapshot(()=>assert.fail('invalid input reached GitHub'),{expectedProject}),/正整数/);
+ }
+});
