@@ -7,6 +7,7 @@ const PAGE='pageInfo{hasNextPage endCursor}';
 const REPO='repository{nameWithOwner isPrivate}';
 const PR='id url number state '+REPO;
 const FIND=`query($org:String!,$after:String){organization(login:$org){login projectsV2(first:30,after:$after){nodes{id number title url closed public} ${PAGE}}}}`;
+const TARGET=`query($org:String!,$number:Int!){organization(login:$org){login projectV2(number:$number){id number title url closed public}}}`;
 const CARDS=`query($id:ID!,$after:String){node(id:$id){... on ProjectV2{id items(first:40,after:$after){nodes{id type isArchived content{__typename ... on Issue{id} ... on PullRequest{${PR}} ... on DraftIssue{id}}} ${PAGE}}}}}`;
 const ISSUE=`query($id:ID!){node(id:$id){... on Issue{id number url title state stateReason ${REPO} parent{id}
 assignees(first:20){nodes{login} ${PAGE}}
@@ -84,12 +85,24 @@ export function githubGraphql(token,fetcher=fetch){
    return payload.data;
  };
 }
-export async function snapshot(query){
- const projects=unique(await collectPages(async after=>{
-   const d=await query(FIND,{org:ORG,after});
-   check(d.organization?.login?.toLowerCase()===ORG.toLowerCase(),'无法读取组织 Projects 列表');
-   return d.organization.projectsV2;
- }),x=>x.id);
+export async function snapshot(query,{expectedProject}={}){
+ let projects;
+ if(expectedProject!==undefined&&expectedProject!==''){
+   const number=Number(expectedProject);
+   check(typeof expectedProject==='string'&&/^[1-9][0-9]*$/.test(expectedProject)&&number<=2147483647,
+     '试点 Project 编号必须为正整数');
+   const {organization}=await query(TARGET,{org:ORG,number});
+   const target=organization?.projectV2;
+   check(organization?.login?.toLowerCase()===ORG.toLowerCase()&&target?.number===number&&target.closed===false,
+     '凭据看不到指定的开放项目；未同步。请确认组织审批和项目成员权限');
+   projects=unique([target],x=>x.id);
+ }else{
+   projects=unique(await collectPages(async after=>{
+     const d=await query(FIND,{org:ORG,after});
+     check(d.organization?.login?.toLowerCase()===ORG.toLowerCase(),'无法读取组织 Projects 列表');
+     return d.organization.projectsV2;
+   }),x=>x.id);
+ }
  const result=[];
  for(const project of projects){
    check(Number.isSafeInteger(project.number)&&project.number>0&&typeof project.public==='boolean'&&typeof project.closed==='boolean','GitHub Project 元数据不完整');
@@ -123,11 +136,8 @@ export async function snapshot(query){
 }
 
 export async function runPreview(env=process.env,log=console.log){
- const projects=await snapshot(githubGraphql(env.GH_PROJECTS_READ_TOKEN));
+ const projects=await snapshot(githubGraphql(env.GH_PROJECTS_READ_TOKEN),{expectedProject:env.GH_EXPECTED_PROJECT});
  check(projects.length>0,'凭据未读到任何开放项目；未同步。请确认凭据能访问目标 Project');
- const expected=env.GH_EXPECTED_PROJECT;
- if(expected)check(/^[1-9][0-9]*$/.test(expected)&&projects.some(p=>String(p.project.number)===expected),
-   '凭据看不到指定的开放项目；未同步。请确认组织审批和项目成员权限');
  if(env.FEISHU_CHECK_TARGET==='true'){
    try{
      await makeAPI({base:env.FEISHU_BASE_TOKEN,index:env.FEISHU_INDEX_TABLE_ID,
