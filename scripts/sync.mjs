@@ -143,19 +143,26 @@ export async function sync(api,config,{apply=false,log=console.log}={}){
   if(!enrolled.length)throw new Error('没有批次勾选「同步 GitHub」，未写入');
   for(const batch of enrolled){
     const children=records(await api.rows(batch.table),batch.parent);
-    if(!children.length){log('空批次跳过');continue;}
+    if(!children.length)throw new Error('已启用分表没有可读取的记录，无法确认批次完整性；整轮未写入');
     const repos=new Set(children.map(c=>c.repo));
     if(repos.size!==1)throw new Error('同一个批次必须来自同一个经批准的仓库');
     const native=await api.children(children[0].repo,batch.parent);
-    const direct=new Map(native.map(i=>[i.number,i]));
+    const direct=new Map();
+    for(const issue of native){
+      const target=issueUrl(issue?.html_url);
+      if(issue.number!==target.n||issue.pull_request||direct.has(target.key))
+        throw new Error('GitHub 原生子 Issue 列表存在重复或无效记录；整轮未写入');
+      direct.set(target.key,issue);
+    }
     for(const row of children){
       if(globally.has(row.key))throw new Error('同一 Issue 出现在两个已启用的批次');
       globally.add(row.key);total++;
-      if(!direct.has(row.n))throw new Error('存在一条记录不属于所绑定的 GitHub 原生子 Issue');
-      const p=plan(direct.get(row.n),row);
+      if(!direct.has(row.key))throw new Error('存在一条记录不属于所绑定的 GitHub 原生子 Issue');
+      const p=plan(direct.get(row.key),row);
       if(p.closedWithoutCompletion)log('有 Issue 关闭原因不是完成，不计入已完成');
       if(Object.keys(p.patch).length)pending.push({table:batch.table,...row,patch:p.patch});
     }
+    if(children.length!==direct.size)throw new Error('飞书分表遗漏 GitHub 原生子 Issue：飞书 '+children.length+' 行，GitHub '+direct.size+' 项；整轮未写入');
   }
   for(const change of pending){
     if(apply)await api.update(change.table,change.id,change.patch);

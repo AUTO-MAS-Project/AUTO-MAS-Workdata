@@ -4,7 +4,7 @@ GitHub 原生子 Issue → 飞书派工分表。主仓不需要增加工作流�
 
 ## 初次配置
 
-在「全部父 Issue」索引新增复选框「同步 GitHub」。首轮只勾选准备好的试点批次，演示批次保持关闭。每个新批次继续添加自己的分表，并在索引填写「父 Issue」和「打开子 Issue 表」、勾选开关，不改脚本。子表使用「父 Issue」「子任务」「GitHub Issue（示例）」「负责人」「状态」；最后两列是唯一写入目标。实际 GitHub 链接必须属于 AUTO-MAS-Project/AUTO-MAS，且记录是父 Issue 的原生子项。
+在「全部父 Issue」索引新增复选框「同步 GitHub」。首轮只勾选准备好的试点批次，演示批次保持关闭。每个新批次继续添加自己的分表，并在索引填写「父 Issue」和「打开子 Issue 表」、勾选开关，不改脚本。子表使用「父 Issue」「子任务」「GitHub Issue（示例）」「负责人」「状态」；最后两列是唯一写入目标。实际 GitHub 链接必须属于 AUTO-MAS-Project/AUTO-MAS，且分表必须覆盖该父 Issue 的全部 GitHub 原生子项。一旦分表读不到记录、遗漏任务或绑定错项，整轮中止，不写任何批次。
 
 在仓库 Actions 配置：
 - 变量 FEISHU_APP_ID：派工应用 ID；FEISHU_BASE_HOST：派工表链接的域名，例如 example.feishu.cn（不加 https:// 或路径）。
@@ -17,6 +17,6 @@ GitHub 原生子 Issue → 飞书派工分表。主仓不需要增加工作流�
 2. 确认所有启用批次匹配预期、行数和差异正确，再设置 FEISHU_SYNC_APPLY=true。
 3. 后续从 GitHub 正常认领／撤销、完成／重开，核对分表。如果想暂停，把 FEISHU_SYNC_ENABLED 置为 false，不用撤销成员权限。
 
-定时不承诺即时；主仓没有改动，因此主仓 Issue 事件不会自动推送给这个仓。启用定时会消耗组织 Actions 配额。线上权限未验前只启动代码验证作业。
+定时不承诺即时；主仓没有改动，因此主仓 Issue 事件不会自动推送给这个仓。定时对账仅在同时启用同步和写入后运行，会消耗组织 Actions 配额。线上权限未验前只启动代码验证作业。
 
 本地：Node.js 22+，`node --test scripts/sync.test.mjs`。测试不操作正式飞书或 GitHub。

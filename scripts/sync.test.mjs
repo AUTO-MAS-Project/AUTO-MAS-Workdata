@@ -81,3 +81,18 @@ test('只读真实 HTTP 客户端路径：身份、字段、分页、GitHub 原�
   assert.ok(calls.some(([p,q,m,t])=>p.endsWith('/issues/4/sub_issues')&&m==='GET'&&!t));
   assert.ok(calls.every(x=>x[2]!=='PUT'));
 });
+
+test('已启用的第二批少一条或完全不可见，预检和写入均失败且不写第一批',async()=>{
+  for(const seen of [[row(5,50)],[]])for(const apply of [false,true]){
+    const messages=[];
+    const api={...fixture(),rows:async t=>t==='tblFirst123'?[row(4,40)]:seen,
+      children:async(_,p)=>p===4?[gh(40)]:[gh(50),gh(51)],
+      update:async()=>assert.fail('不能写任何批次')};
+    await assert.rejects(sync(api,c,{apply,log:m=>messages.push(m)}),/遗漏 GitHub|没有可读取/);
+    assert.ok(!messages.some(m=>m.includes('预检完成')||m.includes('完成写入')));
+  }
+});
+test('飞书行数相同但 Issue 集合不匹配，拒绝全部写入',async()=>{
+  const api={...fixture(),children:async(_,p)=>p===4?[gh(40)]:[gh(51)],update:async()=>assert.fail()};
+  await assert.rejects(sync(api,c,{apply:true,log(){}}),/不属于所绑定/);
+});
