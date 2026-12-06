@@ -64,16 +64,19 @@ export function plan(issue,row){
     closedWithoutCompletion:issue.state==='closed'&&!completed};
 }
 
-async function request(fetcher,url,{method='GET',token,body,github=false}={}){
+async function request(fetcher,url,{method='GET',token,body,github=false,stage}={}){
   const headers={Accept:github?'application/vnd.github+json':'application/json'};
   if(github)headers['X-GitHub-Api-Version']='2022-11-28';
   if(token)headers.Authorization='Bearer '+token;
   if(body)headers['Content-Type']='application/json; charset=utf-8';
-  const label=github?'GitHub':'飞书';
+  const label=github?'GitHub':stage?'飞书（'+stage+'）':'飞书';
   const response=await fetcher(url,{method,headers,body:body&&JSON.stringify(body),redirect:'error',signal:AbortSignal.timeout(12000)}).catch(()=>{throw new Error(label+' 请求失败或超时');});
-  if(!response.ok)throw new Error(label+' HTTP '+response.status);
+  if(!response.ok){
+    const detail=await response.json().catch(()=>null);
+    throw new Error(label+' HTTP '+response.status+(!github&&Number.isSafeInteger(detail?.code)?' / API '+detail.code:''));
+  }
   const d=await response.json().catch(()=>{throw new Error(label+' 响应不是 JSON');});
-  if(!github&&d?.code!==0)throw new Error('飞书 API 错误 '+(Number.isSafeInteger(d?.code)?d.code:'未知'));
+  if(!github&&d?.code!==0)throw new Error(label+' API 错误 '+(Number.isSafeInteger(d?.code)?d.code:'未知'));
   return d;
 }
 
@@ -84,7 +87,7 @@ export function makeAPI(config,fetcher=fetch){
   const workspace='https://open.feishu.cn/open-apis/bitable/v1/apps/'+base+'/tables/';
   let token;
   const get=(url,options)=>request(fetcher,url,options);
-  const fe=(table,path,options)=>get(workspace+table+path,{...options,token});
+  const fe=(table,path,options)=>get(workspace+table+path,{...options,token,stage:(table===index?'父索引':'子分表')+(path.startsWith('/fields')?'字段':options?.method==='PUT'?'写入':'记录')});
   async function items(table,path,body){
     const out=[],seen=new Set();let next;
     do{
@@ -110,7 +113,7 @@ export function makeAPI(config,fetcher=fetch){
   return {
     async index(){
       const d=await get('https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal',{
-        method:'POST',body:{app_id:appId,app_secret:appSecret}});
+        method:'POST',stage:'应用鉴权',body:{app_id:appId,app_secret:appSecret}});
       if(typeof d.tenant_access_token!=='string'||!d.tenant_access_token)throw new Error('飞书未返回应用凭证');
       token=d.tenant_access_token;
       return rows(index,{[fields.parent]:1,[fields.binding]:15,[fields.enable]:7});
