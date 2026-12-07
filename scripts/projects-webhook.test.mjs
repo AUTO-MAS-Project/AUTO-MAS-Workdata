@@ -132,3 +132,45 @@ test('生产 handler 保留要求正确 receiver 的运行时 fetch',async()=>{
    globalThis.fetch=original;
  }
 });
+
+test('令牌外侧空白会清理，非法值仅报告固定类别而且不发起请求',async()=>{
+ const x=simulate();
+ const lines=[];
+ const original=console.warn;
+ try{
+   console.warn=(...args)=>lines.push(args);
+   assert.equal((await receive(req('projects_v2_item',item),{...env,GITHUB_DISPATCH_TOKEN:'  demo-writer\r\n'},x.fetcher)).status,202);
+   assert.equal(x.hits[0][1].headers.Authorization,'Bearer demo-writer');
+   assert.equal((await receive(req('projects_v2_item',item),{...env,GITHUB_DISPATCH_TOKEN:'demo\nprivate-example'},x.fetcher)).status,503);
+   assert.equal(x.hits.length,1);
+   assert.deepEqual(lines,[['workdata_dispatch_config','token_format']]);
+ }finally{console.warn=original;}
+});
+test('Worker 转发日志只记录固定类别，不泄露异常消息',async()=>{
+ const lines=[];
+ const original=console.warn;
+ try{
+   console.warn=(...args)=>lines.push(args);
+   for(const failure of [new TypeError('Illegal invocation: sensitive example'),new Error('TLS example'),new TypeError('sensitive example')]){
+     const reply=await receive(req('projects_v2_item',item),env,async()=>{throw failure;});
+     assert.equal(reply.status,502);
+   }
+   assert.deepEqual(lines,[['workdata_dispatch_transport','receiver'],['workdata_dispatch_transport','tls'],['workdata_dispatch_transport','type_error']]);
+ }finally{console.warn=original;}
+});
+
+test('兼容旧版 Workers 且不跟随 GitHub 重定向',async()=>{
+ const x=simulate(parent,302);
+ const reply=await receive(req('issues',issue),env,x.fetcher);
+ assert.equal(reply.status,502);
+ assert.equal(x.hits.length,2);
+ assert.equal(x.hits[0][1].redirect,'manual');
+ assert.equal(x.hits[1][1].redirect,'manual');
+ const y=simulate();
+ const parentRedirect=await receive(req('issues',issue),env,async(url,params)=>{
+   y.hits.push([url,params]);
+   return new Response(null,{status:302,headers:{Location:'https://example.test/never-reached'}});
+ });
+ assert.equal(parentRedirect.status,502);
+ assert.equal(y.hits.length,1);
+});
