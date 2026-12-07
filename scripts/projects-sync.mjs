@@ -1,0 +1,242 @@
+import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { collectPages, githubGraphql, snapshot } from './projects-preview.mjs';
+import { makeAPI } from './sync.mjs';
+
+const REPO = 'AUTO-MAS-Project/AUTO-MAS';
+const PROJECT_URL = 'https://github.com/orgs/AUTO-MAS-Project/projects/';
+const TABLE = /^tbl[A-Za-z0-9]{5,}$/;
+const RECORD = /^rec[A-Za-z0-9]{3,}$/;
+const K = 'GitHub Project ID', LINK = 'GitHub Project', PARENT = '父 Issue';
+const CHILD = '打开子 Issue 表', TITLE = '派工名称', SW = '同步 GitHub';
+const TASK = '子任务', ISSUE = 'GitHub Issue（示例）', PR = 'GitHub PR（示例）';
+const OWNER = '负责人', STATUS = '状态', DEP = '前置任务';
+const ALLOWED_STATUS = ['待认领', '已认领', '已完成', '已取消', '已关闭（未确认完成）'];
+const INDEX = { [TITLE]:1, [PARENT]:1, [CHILD]:15, [SW]:7 };
+const METADATA = { [K]:1, [LINK]:15 };
+const ROW = { [TASK]:1, [PARENT]:1, [ISSUE]:15, [STATUS]:3, [OWNER]:1, [DEP]:1, [PR]:15, '关联 PR 链接':1 };
+
+class Stop extends Error {}
+function check(ok, message){ if(!ok) throw new Stop(message); }
+const str = v => typeof v==='string' ? v : Array.isArray(v) ? v.map(str).join('') :
+ typeof v?.text==='string' ? v.text : '';
+const url = v => typeof v==='string' ? v : Array.isArray(v)&&v.length===1 ? url(v[0]) : v?.link??v?.url??'';
+const link = (text, link) => ({text,link});
+const digest = s => createHash('sha256').update(s).digest('hex').slice(0,20);
+function issueOK(i){
+ return i?.repository?.isPrivate===false && i.repository.nameWithOwner?.toLowerCase()===REPO.toLowerCase() &&
+   Number.isSafeInteger(i.number) && i.number>0 &&
+   i.url?.toLowerCase()===('https://github.com/'+REPO+'/issues/'+i.number).toLowerCase();
+}
+function publicPR(p) {
+ const repo = p?.repository?.nameWithOwner;
+ return p?.repository?.isPrivate===false && typeof repo==='string' &&
+   /^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(repo) && Number.isSafeInteger(p.number) && p.number>0 &&
+   p.url?.toLowerCase()===('https://github.com/'+repo+'/pull/'+p.number).toLowerCase();
+}
+function status(x, hasOwner) {
+ switch(x) {
+   case 'completed': return '已完成';
+   case 'cancelled': return '已取消';
+   case 'closed-unknown': return '已关闭（未确认完成）';
+   case 'open': return hasOwner?'已认领':'待认领';
+ }
+ throw new Stop('Issue 状态未知，未写入');
+}
+
+export function projectPlan(source, nativeChildren, {apply=false, approvedPrivate=false}={}){
+ const {project, tasks, summaryIssues} = source;
+ check(project?.url===PROJECT_URL+project.number && project.closed===false &&
+   typeof project.id==='string' && project.id && typeof project.title==='string' && project.title.trim() &&
+   typeof project.public==='boolean','项目元数据不完整');
+ check(!apply || project.public || approvedPrivate,'私有项目未确认飞书观看范围，未写入');
+ check(summaryIssues.length===1 && issueOK(summaryIssues[0]),'现有结构图需要一个可验证的公开父 Issue');
+ const parent=summaryIssues[0], parentText='#'+parent.number;
+ check(tasks.length>0 && tasks.every(i=>issueOK(i)&&i.parent?.id===parent.id&&typeof i.title==='string'&&i.title.trim()),
+   '项目包含不属于目标父 Issue 的任务，未写入');
+ const native = new Set(nativeChildren.map(x=>typeof x.node_id==='string'&&x.html_url?.toLowerCase()===
+   ('https://github.com/'+REPO+'/issues/'+x.number).toLowerCase()? x.node_id : null));
+ const byId = new Map(tasks.map(t=>[t.id,t.number]));
+ check(!native.has(null)&&native.size===nativeChildren.length && native.size===tasks.length &&
+   byId.size===tasks.length && new Set(byId.values()).size===tasks.length &&
+   tasks.every(i=>native.has(i.id)), 'Project 与 GitHub 原生子 Issue 清单不一致，未写入');
+ const expected=new Map();
+ for(const task of tasks) {
+   const owners=[...new Set(task.assignees.map(a=>a.login.toLowerCase()))].sort();
+   check(owners.every(u=>/^[a-z0-9][a-z0-9-]{0,99}$/.test(u)), 'GitHub 负责人字段无效');
+   const prs=task.closedByPullRequestsReferences.filter(publicPR);
+   const fields={
+     [TASK]:'#'+task.number+' '+task.title, [PARENT]:parentText, [ISSUE]:link('#'+task.number,task.url),
+     [STATUS]:status(task.completion,owners.length>0), [OWNER]:owners.map(u=>'@'+u).join('、')||null,
+     [DEP]:task.blockedBy.filter(d=>byId.has(d.id)).map(d=>byId.get(d.id)).sort((a,b)=>a-b).map(n=>'#'+n).join('、')||null,
+     [PR]:prs.length===1?link('#'+prs[0].number,prs[0].url):null,
+     '关联 PR 链接':prs.map(p=>p.url).sort().join('\n')||null,
+   };
+   expected.set(task.url.toLowerCase(),fields);
+ }
+ const done=tasks.filter(i=>i.completion==='completed').length;
+ return {tableName:'GH Project '+project.number+' · '+digest(project.id), expected,
+   indexFields:{[K]:project.id,[TITLE]:project.title,[PARENT]:parentText,[LINK]:link('打开 GitHub Project',project.url)},
+   progress:{'任务数':tasks.length,'完成数':done,'完成比例':Math.round(100*done/tasks.length)+'%'}};
+}
+function field(name,type) {
+ return {field_name:name,type,...(type===3?{property:{options:ALLOWED_STATUS.map(name=>({name}))}}:{})};
+}
+function binding(raw, cfg){
+ if(!raw) return null;
+ let u; try{u=new URL(raw);}catch{throw new Stop('分表链接无效，未写入');}
+ const t=u.searchParams.get('table');
+ check(u.origin==='https://'+cfg.host && u.pathname==='/base/'+cfg.base && !u.username && !u.password &&
+   TABLE.test(t??'') && u.searchParams.getAll('table').length===1 && t!==cfg.index,'分表链接指向意外目标');
+ return t;
+}
+function changed(actual,wanted){
+ return Object.fromEntries(Object.entries(wanted).filter(([k,v])=>v&&typeof v==='object'&&v.link
+   ? url(actual[k])!==v.link || str(actual[k])!==v.text
+   : v===null ? !!url(actual[k])||!!str(actual[k])
+   : typeof v==='number'||typeof v==='boolean' ? actual[k]!==v : str(actual[k])!==v));
+}
+function schema(list, wanted){
+ const map=new Map(list.map(f=>[f.field_name,f]));
+ for(const [name,type] of Object.entries(wanted)){
+   check(map.get(name)?.type===type,'飞书字段缺失或类型不符');
+   if(type===3)check(ALLOWED_STATUS.every(s=>map.get(name).property?.options?.some(x=>x.name===s)),'飞书状态选项不全');
+ }
+ return map;
+}
+
+export async function reconcile(api,cfg,plan,{apply=false}={}){
+ const indexSchema=schema(await api.fields(cfg.index),INDEX);
+ const optional=Object.entries(METADATA).filter(([k,t])=>{
+   check(!indexSchema.has(k)||indexSchema.get(k).type===t,'飞书项目索引字段类型不符');
+   return indexSchema.has(k);
+ });
+ const available=Object.keys(INDEX).concat(optional.map(([k])=>k),
+   Object.keys(plan.progress).filter(k=>indexSchema.get(k)?.type===(typeof plan.progress[k]==='number'?2:1)));
+ const all=await api.rows(cfg.index,available);
+ const targets=all.filter(r=>str(r.fields?.[K])===plan.indexFields[K]);
+ check(targets.length<=1,'项目索引重复，未写入');
+ const target=targets[0];
+ check(!target || RECORD.test(target.record_id)&&str(target.fields[PARENT])===plan.indexFields[PARENT]&&
+   target.fields[SW]!==true,'目标索引与旧同步冲突，未写入');
+ check(!all.some(r=>r!==target && str(r.fields?.[PARENT])===plan.indexFields[PARENT]),'同一父 Issue 已被其他批次占用');
+ const tables=(await api.tables()).filter(t=>t.name===plan.tableName);
+ check(tables.length<=1,'项目分表重复，未写入');
+ let table=tables[0]?.table_id;
+ const bound=binding(url(target?.fields[CHILD]),cfg);
+ check(!table || TABLE.test(table)&&table!==cfg.index,'目标分表标识无效');
+ check(!bound||bound===table,'索引指向其他分表，未写入');
+ if(table)check(!all.some(r=>r!==target&&url(r.fields?.[CHILD]).includes('table='+table)), '目标分表已绑定另一批次');
+ const existing = table ? await readTable(api,table) : [];
+ const ops=taskOps(existing,plan);
+ if(!apply) return {write:false};
+ if(!table){
+   table=await api.createTable(plan.tableName,Object.entries(ROW).map(([k,t])=>field(k,t)));
+   check(TABLE.test(table??'')&&table!==cfg.index,'飞书未确认新分表；请先重跑预检');
+   check((await readTable(api,table)).length===0,'新分表非空，不覆盖已有记录');
+ }
+ for(const fields of ops.create)await api.create(table,fields);
+ for(const [id,fields] of ops.update)await api.update(table,id,fields);
+ const verified=taskOps(await readTable(api,table),plan);
+ check(!verified.create.length&&!verified.update.length,'飞书任务回读与计划不符；未更新索引');
+ for(const [k,t] of Object.entries(METADATA))if(!indexSchema.has(k))await api.createField(cfg.index,field(k,t));
+ const desired={...plan.indexFields,[CHILD]:link('打开项目任务表','https://'+cfg.host+'/base/'+cfg.base+'?table='+table)};
+ for(const k of Object.keys(plan.progress))if(available.includes(k))desired[k]=plan.progress[k];
+ const patch=target?changed(target.fields,desired):desired;
+ if(Object.keys(patch).length){
+   if(target)await api.update(cfg.index,target.record_id,patch);
+   else await api.create(cfg.index,desired);
+ }
+ const confirmation=(await api.rows(cfg.index,Object.keys(desired))).filter(r=>str(r.fields?.[K])===plan.indexFields[K]);
+ check(confirmation.length===1&&!Object.keys(changed(confirmation[0].fields,desired)).length,'飞书索引回读不匹配');
+ return {write:true};
+}
+
+async function readTable(api,table){
+ schema(await api.fields(table),ROW);
+ return api.rows(table,Object.keys(ROW));
+}
+function taskOps(rows,plan){
+ const remaining=new Map(plan.expected), update=[], ids=new Set();
+ for(const r of rows){
+   const key=url(r.fields?.[ISSUE]).toLowerCase();
+   check(RECORD.test(r.record_id??'')&&!ids.has(r.record_id)&&remaining.has(key)&&
+     str(r.fields[PARENT])===plan.indexFields[PARENT],'分表存在过期、重复或外来任务；不删除或覆盖');
+   ids.add(r.record_id);
+   const diff=changed(r.fields,remaining.get(key));
+   remaining.delete(key);
+   if(Object.keys(diff).length)update.push([r.record_id,diff]);
+ }
+ return {create:[...remaining.values()],update};
+}
+export function feishu(cfg,fetcher=fetch){
+ check(/^[A-Za-z0-9]{12,}$/.test(cfg.base??'')&&TABLE.test(cfg.index??'')&&
+   /^cli_[A-Za-z0-9]+$/.test(cfg.appId??'')&&cfg.appSecret&&/^([a-z0-9-]+\.)*feishu\.cn$/i.test(cfg.host??''),
+   '飞书配置不完整');
+ const root='https://open.feishu.cn/open-apis';
+ const path='/bitable/v1/apps/'+cfg.base+'/tables';
+ let token;
+ async function call(resource,label,method='GET',body){
+   const res=await fetcher(root+resource,{method,headers:{
+     Accept:'application/json','Content-Type':'application/json; charset=utf-8',
+     ...(token?{Authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body),
+     redirect:'error',signal:AbortSignal.timeout(15000)}).catch(()=>null);
+   check(res,label+'请求失败或超时');
+   const d=await res.json().catch(()=>null);
+   check(res.ok&&d?.code===0,label+'失败；HTTP '+res.status+(Number.isInteger(d?.code)?' / API '+d.code:''));
+   return d;
+ }
+ async function list(resource,label,body){
+   const items=await collectPages(async cursor=>{
+     const query=new URLSearchParams({page_size:'100'});
+     if(cursor)query.set('page_token',cursor);
+     const {data}=await call(resource+'?'+query,label,body?'POST':'GET',body);
+     check(typeof data?.has_more==='boolean' && (data.items==null||Array.isArray(data.items)),label+'分页不完整');
+     return {nodes:data.items??[],pageInfo:{hasNextPage:data.has_more,endCursor:data.page_token}};
+   }).catch(e=>{if(e instanceof Stop)throw e;throw new Stop(label+'分页不完整');});
+   return items;
+ }
+ async function record(table,label,method,fields,id){
+   const {data}=await call(path+'/'+table+'/records'+(id?'/'+id:''),label,method,{fields});
+   check(RECORD.test(data?.record?.record_id??'')&&(!id||data.record.record_id===id),label+'未收到记录确认；请先重跑预检');
+ }
+ return {
+   async auth(){
+     const d=await call('/auth/v3/tenant_access_token/internal','飞书应用鉴权','POST',{app_id:cfg.appId,app_secret:cfg.appSecret});
+     check(typeof d.tenant_access_token==='string'&&d.tenant_access_token,'飞书鉴权未返回凭证');
+     token=d.tenant_access_token;
+   },
+   tables:()=>list(path,'飞书列出分表'),
+   fields: t=>list(path+'/'+t+'/fields','飞书读取字段'),
+   rows: (t,names)=>list(path+'/'+t+'/records/search','飞书读取记录',{field_names:names,automatic_fields:false}),
+   async createField(t,f){await call(path+'/'+t+'/fields','飞书新增项目字段','POST',f);},
+   async createTable(name,fields){
+     const {data}=await call(path,'飞书新增项目分表','POST',{table:{name,default_view_name:'任务明细',fields}});
+     return data?.table_id;
+   },
+   create:(t,f)=>record(t,'飞书新增记录','POST',f),
+   update:(t,id,f)=>record(t,'飞书更新记录','PUT',f,id),
+ };
+}
+
+export async function run(env=process.env,log=console.log){
+ const expectedProject=env.GH_EXPECTED_PROJECT;
+ check(/^[1-9]\d*$/.test(expectedProject??''),'必须指定一个 Project 编号');
+ const apply=env.PROJECTS_SYNC_APPLY==='true', approvedPrivate=env.PROJECTS_PRIVATE_AUDIENCE_CONFIRMED==='true';
+ const cfg={base:env.FEISHU_BASE_TOKEN,index:env.FEISHU_INDEX_TABLE_ID,host:env.FEISHU_BASE_HOST,
+   appId:env.FEISHU_APP_ID,appSecret:env.FEISHU_APP_SECRET,githubToken:env.GH_PROJECTS_READ_TOKEN};
+ const sources=await snapshot(githubGraphql(cfg.githubToken),{expectedProject})
+   .catch(()=>{throw new Stop('GitHub 项目快照读取失败；未写入');});
+ const s=sources[0];
+ check(sources.length===1&&s.summaryIssues.length===1&&issueOK(s.summaryIssues[0]),'找不到单一公开父 Issue；未写入');
+ const nativeChildren=await makeAPI(cfg).children(REPO,s.summaryIssues[0].number)
+   .catch(()=>{throw new Stop('GitHub 原生子 Issue 无法核对；未写入');});
+ const p=projectPlan(s,nativeChildren,{apply,approvedPrivate});
+ const api=feishu(cfg);
+ await api.auth();
+ await reconcile(api,cfg,p,{apply});
+ log(apply?'项目分表和索引已回读确认。':'项目分表和索引预检通过；未写入。');
+}
+
+if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url)
+ await run().catch(e=>{console.error(e instanceof Stop?e.message:'项目同步内部错误；停止，先重新预检');process.exitCode=1;});
