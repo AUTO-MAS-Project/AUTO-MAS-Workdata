@@ -22,9 +22,12 @@ function mock(){
  schemas.set(cfg.index,Object.entries({'派工名称':1,'父 Issue':1,'打开子 Issue 表':15,'同步 GitHub':7,'完成比例':1}).map(([field_name,type])=>({field_name,type})));
  rows.set(cfg.index,[{record_id:'recLegacy',fields:{'父 Issue':'#99','派工名称':'历史','同步 GitHub':true}}]);
  let count=0;
+ let role={role_id:'rolPlainReader',role_name:'普通用户',table_roles:[{table_id:'tblOtherTable',table_perm:2,rec_rule:{conditions:[]}}]};
  const api={
    calls,live,rowsDB:rows,schemas,
    async tables(){return live;},
+   async roles(){return [structuredClone(role)];},
+   async updateRole(id,patch){assert.equal(id,role.role_id);calls.push('acl');role={...role,...structuredClone(patch)};},
    async fields(t){return schemas.get(t);},
    async rows(t,keys){return rows.get(t).map(r=>({...r,fields:Object.fromEntries(keys.map(k=>[k,r.fields[k]]))}));},
    async createField(t,f){calls.push('field');schemas.get(t).push(f);},
@@ -62,7 +65,7 @@ test('预检不写；先写分表后公开索引；回读通过、重跑不重�
  await reconcile(api,cfg,p);
  assert.deepEqual(api.calls,[]);
  await reconcile(api,cfg,p,{apply:true});
- assert.deepEqual(api.calls,['table','task:add','task:add','field','field','index:add']);
+ assert.deepEqual(api.calls,['table','task:add','task:add','acl','field','field','index:add']);
  const after=api.calls.length;
  await reconcile(api,cfg,p,{apply:true});
  assert.equal(api.calls.length,after);
@@ -120,4 +123,56 @@ test('权限失败只显示飞书接口所需的白名单 scope，不泄漏原�
     ]}}),{status:400}));
  await api.auth();
  await assert.rejects(api.tables(), e=>e.message.includes('base:table:read')&&!/sensitive|not-a-permission/.test(e.message));
+});
+
+test('角色失败不发布索引，已写入分表支持重跑补授权',async()=>{
+ const api=mock(), p=projectPlan(fixture(),native), orig=api.updateRole;
+ api.updateRole=async()=>{throw Error('role permission absent');};
+ await assert.rejects(reconcile(api,cfg,p,{apply:true}),/permission absent/);
+ assert.equal(api.rowsDB.get(cfg.index).length,1);
+ assert.equal(api.rowsDB.get('tblDemoTasks').length,2);
+ api.updateRole=orig;
+ await reconcile(api,cfg,p,{apply:true});
+ assert.equal(api.live.length,1);
+ const [role]=await api.roles();
+ assert.deepEqual(role.table_roles[0],{table_id:'tblOtherTable',table_perm:2,rec_rule:{conditions:[]}});
+ assert.equal(role.table_roles[1].table_perm,1);
+ assert.equal(role.table_roles[1].view_perm,1);
+});
+test('普通用户角色无法辨认时不写任何东西',async()=>{
+ const api=mock(),p=projectPlan(fixture(),native);
+ api.roles=async()=>[];
+ await assert.rejects(reconcile(api,cfg,p,{apply:true}),/未能唯一核实/);
+ assert.deepEqual(api.calls,[]);
+});
+test('对已有人工限制的项目分表不扩大权限',async()=>{
+ const api=mock(),p=projectPlan(fixture(),native);
+ await reconcile(api,cfg,p,{apply:true});
+ const [role]=await api.roles();
+ role.table_roles[1].field_perm={'子任务':1};
+ api.roles=async()=>[role];
+ const after=api.calls.length;
+ await assert.rejects(reconcile(api,cfg,p,{apply:true}),/自定义阅读范围/);
+ assert.equal(api.calls.length,after);
+});
+test('拒绝同步期间角色权限变化，且不覆盖其他表',async()=>{
+ const api=mock(),p=projectPlan(fixture(),native), orig=api.roles;
+ let reads=0;
+ api.roles=async()=>{const roles=await orig(); if(++reads===2)roles[0].table_roles[0].table_perm=4;return roles;};
+ await assert.rejects(reconcile(api,cfg,p,{apply:true}),/刚发生变化/);
+ assert.equal(api.calls.includes('acl'),false);
+ assert.equal(api.rowsDB.get(cfg.index).length,1);
+});
+test('权限写入后如果其他表规则意外丢失，不发布项目索引',async()=>{
+ const api=mock(),p=projectPlan(fixture(),native), orig=api.updateRole;
+ api.updateRole=(id,patch)=>orig(id,{...patch,table_roles:patch.table_roles.slice(1)});
+ await assert.rejects(reconcile(api,cfg,p,{apply:true}),/权限回读不符/);
+ assert.equal(api.rowsDB.get(cfg.index).length,1);
+});
+test('建表后飞书自动列入默认无权限条目时，仍能配置只读',async()=>{
+ const api=mock(),p=projectPlan(fixture(),native), orig=api.roles;
+ api.roles=async()=>{const roles=await orig(); if(api.live.length&&!roles[0].table_roles.some(r=>r.table_id==='tblDemoTasks'))roles[0].table_roles.push({table_id:'tblDemoTasks',table_perm:0});return roles;};
+ await reconcile(api,cfg,p,{apply:true});
+ assert.equal(api.calls.includes('acl'),true);
+ assert.equal(api.rowsDB.get(cfg.index).length,2);
 });
