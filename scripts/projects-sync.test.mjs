@@ -216,3 +216,19 @@ test('角色请求体被拒时仅显示可识别的结构路径，不打印消�
  await assert.rejects(api.updateRole('rolPlainReader',{role_name:'普通用户',table_roles:[]}),
    e=>e.message.includes('conditions[1].field_type')&&!/privateName|secret-value/.test(e.message));
 });
+test('试填目标表名时只在目标条目加 table_name，不改其他权限字段',async()=>{
+ const hit=[];
+ const api=feishu({...cfg,appId:'cli_demo',appSecret:'synthetic'},async (url,req)=>{
+   hit.push(req);
+   return new Response(JSON.stringify(hit.length===1?{code:0,tenant_access_token:'mock'}:{code:0}));
+ });
+ await api.auth();
+ await api.updateRole('rolPlainReader',{role_name:'普通用户',table_roles:[
+   {table_id:'tblOtherTable',table_name:'已有表',table_perm:2,view_perm:1},
+   {table_id:'tblDemoTasks',table_perm:1,view_perm:1},
+ ]},{table:'tblDemoTasks',tableName:'GH Project test'});
+ assert.deepEqual(JSON.parse(hit[1].body).table_roles,[
+   {table_id:'tblOtherTable',table_perm:2,view_perm:1},
+   {table_id:'tblDemoTasks',table_perm:1,view_perm:1,table_name:'GH Project test'},
+ ]);
+});
