@@ -139,7 +139,7 @@ function readerPlan(role,table) {
  return {role_name:role.role_name,table_roles};
 }
 
-async function ensureReader(api,role,table){
+async function ensureReader(api,role,table,tableName){
  const unchanged=r=>({...r,table_roles:r.table_roles.filter(x=>x.table_id!==table).sort((a,b)=>a.table_id.localeCompare(b.table_id))});
  const fresh=await readReader(api);
  const prior=role.table_roles.find(r=>r.table_id===table);
@@ -148,7 +148,7 @@ async function ensureReader(api,role,table){
    '普通用户权限刚发生变化；未修改，先重跑预检');
  const patch=readerPlan(fresh,table);
  if(!patch)return;
- await api.updateRole(fresh.role_id,patch);
+ await api.updateRole(fresh.role_id,patch,{table,tableName});
  const after=await readReader(api);
  check(isDeepStrictEqual(unchanged(fresh),unchanged(after)) && readerPlan(after,table)===null,
    '飞书权限回读不符；未更新索引，请管理员核对角色');
@@ -203,7 +203,7 @@ export async function reconcile(api,cfg,plan,{apply=false, log=()=>{}}={}){
  for(const [id,fields] of ops.update)await api.update(table,id,fields);
  const verified=taskOps(await readTable(api,table),plan);
  check(!verified.create.length&&!verified.update.length,'飞书任务回读与计划不符；未更新索引');
- await ensureReader(api,role,table);
+ await ensureReader(api,role,table,plan.tableName);
  for(const [k,t] of Object.entries(METADATA))if(!indexSchema.has(k))await api.createField(cfg.index,field(k,t));
  const desired={...plan.indexFields,[CHILD]:link('打开项目任务表','https://'+cfg.host+'/base/'+cfg.base+'?table='+table)};
  for(const k of Object.keys(plan.progress))if(available.includes(k))desired[k]=plan.progress[k];
@@ -282,12 +282,16 @@ export function feishu(cfg,fetcher=fetch){
    },
    tables:()=>list(path,'飞书列出分表'),
    roles:()=>list(rolePath,'飞书读取自定义角色'),
-   async updateRole(id,patch){
+   async updateRole(id,patch,{table,tableName}={}){
      check(ROLE.test(id??''),'飞书自定义角色标识无效');
      const allowed=new Set(['table_id','table_perm','rec_rule','other_rec_rule','field_perm','allow_add_record','allow_delete_record','view_perm','view_rules','field_action_rules']);
      const table_roles=patch.table_roles.map(({table_name,...entry})=>{
        const pairs=Object.entries(entry).filter(([,v])=>v!=null);
        check(pairs.every(([k])=>allowed.has(k)),'飞书返回了无法安全透传的权限字段；未写入');
+       if(entry.table_id===table){
+         check(typeof tableName==='string' && tableName.length>0 && tableName.length<=50,'派工分表名称无效；未写入');
+         pairs.push(['table_name',tableName]);
+       }
        return Object.fromEntries(pairs);
      });
      await call(rolePath+'/'+id,'飞书更新项目分表的角色权限','PUT',{role_name:patch.role_name,table_roles});
