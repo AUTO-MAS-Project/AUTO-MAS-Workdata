@@ -154,7 +154,19 @@ async function ensureReader(api,role,table){
    '飞书权限回读不符；未更新索引，请管理员核对角色');
 }
 
-export async function reconcile(api,cfg,plan,{apply=false}={}){
+// Report schema shape only, never IDs, names, filter values, or raw API messages.
+const diagnosticPaths = /^(?:role_name|table_roles(?:\[\d{1,3}\])?(?:\.(?:table_id|table_perm|view_perm|view_rules|field_perm|field_action_rules|allow_add_record|allow_delete_record|(?:rec_rule|other_rec_rule)(?:\.(?:perm|other_perm|conjunction|condition_groups|display_rec_rule_version|conditions(?:\[\d{1,2}\])?(?:\.(?:field_name|field_type|operator|value))?))?))?|block_roles|base_rule)$/;
+
+export function roleDiagnostic(role) {
+ const entries=role.table_roles, rules=entries.flatMap(r=>[r.rec_rule,r.other_rec_rule]).filter(Boolean);
+ const conditions=rules.flatMap(r=>Array.isArray(r.conditions)?r.conditions:[]);
+ return '角色权限结构：分表条目 '+entries.length+
+   '；含记录规则 '+rules.length+'；含规则 perm '+rules.filter(r=>r.perm!=null).length+
+   '；含条件 field_type '+conditions.filter(c=>c?.field_type!=null).length+
+   '；含高级条件组 '+rules.filter(r=>r.condition_groups!=null).length;
+}
+
+export async function reconcile(api,cfg,plan,{apply=false, log=()=>{}}={}){
  const indexSchema=schema(await api.fields(cfg.index),INDEX);
  const optional=Object.entries(METADATA).filter(([k,t])=>{
    check(!indexSchema.has(k)||indexSchema.get(k).type===t,'飞书项目索引字段类型不符');
@@ -179,6 +191,7 @@ export async function reconcile(api,cfg,plan,{apply=false}={}){
  const existing = table ? await readTable(api,table) : [];
  const ops=taskOps(existing,plan);
  const role=await readReader(api);
+ if(!apply)log(roleDiagnostic(role));
  if(table)readerPlan(role,table);
  if(!apply) return {write:false};
  if(!table){
@@ -240,8 +253,11 @@ export function feishu(cfg,fetcher=fetch){
    const violations=d?.error?.permission_violations;
    const scopes=d?.code===99991672&&Array.isArray(violations)
      ? [...new Set(violations.filter(v=>v?.type==='action_scope_required'&&knownScopes.has(v.subject)).map(v=>v.subject))].sort() : [];
+   const badFields=method==='PUT'&&resource.startsWith(rolePath+'/')&&d?.code===1254001&&Array.isArray(d?.error?.field_violations)
+     ? [...new Set(d.error.field_violations.map(v=>v?.field).filter(k=>typeof k==='string'&&diagnosticPaths.test(k)))].slice(0,12) : [];
    check(res.ok&&d?.code===0,label+'失败；HTTP '+res.status+(Number.isInteger(d?.code)?' / API '+d.code:'')+
-     (scopes.length?'；飞书列出的权限选项：'+scopes.join('、'):''));
+     (scopes.length?'；飞书列出的权限选项：'+scopes.join('、'):'')+
+     (badFields.length?'；飞书指出字段：'+badFields.join('、'):''));
    return d;
  }
  async function list(resource,label,body){
@@ -303,7 +319,7 @@ export async function run(env=process.env,log=console.log){
  const p=projectPlan(s,nativeChildren,{apply,approvedPrivate});
  const api=feishu(cfg);
  await api.auth();
- await reconcile(api,cfg,p,{apply});
+ await reconcile(api,cfg,p,{apply,log});
  log(apply?'项目分表、普通用户只读权限和索引已回读确认。':'项目分表、普通用户角色读取和索引预检通过；未写入。');
 }
 

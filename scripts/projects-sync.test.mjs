@@ -194,3 +194,25 @@ test('写角色不回送表名或 null，保留有效的旧表限制',async()=>{
    {table_id:'tblDemoTasks',table_perm:1,view_perm:1},
  ]);
 });
+test('只读诊断只打印结构计数，不打印角色或筛选值',async()=>{
+ const api=mock(),p=projectPlan(fixture(),native), msg=[];
+ const [role]=await api.roles();
+ role.table_roles[0].rec_rule={perm:2,conditions:[{field_type:3,value:['secret-example']}]};
+ api.roles=async()=>[role];
+ await reconcile(api,cfg,p,{log:x=>msg.push(x)});
+ assert.match(msg.join(''),/含规则 perm 1；含条件 field_type 1/);
+ assert.doesNotMatch(msg.join(''),/secret-example|tblOtherTable|rolPlainReader/);
+ assert.deepEqual(api.calls,[]);
+});
+test('角色请求体被拒时仅显示可识别的结构路径，不打印消息和自定义字段',async()=>{
+ let hit=0;
+ const api=feishu({...cfg,appId:'cli_demo',appSecret:'synthetic'},async ()=>++hit===1
+  ? new Response(JSON.stringify({code:0,tenant_access_token:'mock'}))
+  : new Response(JSON.stringify({code:1254001,error:{field_violations:[
+      {field:'table_roles[0].rec_rule.conditions[1].field_type',description:'secret-value'},
+      {field:'table_roles[0].field_perm.privateName'},
+    ]}})));
+ await api.auth();
+ await assert.rejects(api.updateRole('rolPlainReader',{role_name:'普通用户',table_roles:[]}),
+   e=>e.message.includes('conditions[1].field_type')&&!/privateName|secret-value/.test(e.message));
+});
