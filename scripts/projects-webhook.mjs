@@ -13,6 +13,8 @@ const ISSUE_ACTIONS = new Set(['assigned','unassigned','closed','reopened','edit
 const MAX = 1024 * 1024;
 const goodNumber = x => Number.isSafeInteger(x) && x > 0;
 const eqName = (a,b) => typeof a==='string' && a.toLowerCase()===b;
+// Workers with older compatibility dates reject redirect:'error' before fetch.
+// With manual mode we never follow redirects; only the expected status succeeds.
 const headers = {'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'AUTO-MAS-Workdata'};
 
 const issueUrl = n => 'https://github.com/'+SOURCE+'/issues/'+n;
@@ -25,7 +27,7 @@ function sourceIssue(issue){
 async function trackedIssue(number,fetcher){
  if(number===PARENT)return true;
  const res=await fetcher(API+'/repos/AUTO-MAS-Project/AUTO-MAS/issues/'+number+'/parent',
-   {headers,redirect:'error',signal:AbortSignal.timeout(3500)});
+   {headers,redirect:'manual',signal:AbortSignal.timeout(3500)});
  if(res.status===404)return false;
  if(!res.ok){
    console.warn('workdata_parent_http',res.status);
@@ -150,7 +152,7 @@ export async function receive(request,env,fetcher=runtimeFetch){
      dispatch=await fetcher(API+TARGET,{
        method:'POST',headers:dispatchHeaders,
        body:JSON.stringify({event_type:'workdata_project_changed',client_payload:{project_number:6}}),
-       redirect:'error',signal
+       redirect:'manual',signal
      });
    }catch(error){
      console.warn('workdata_dispatch_transport',transportKind(error));
