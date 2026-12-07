@@ -281,6 +281,12 @@ export function feishu(cfg,fetcher=fetch){
      token=d.tenant_access_token;
    },
    tables:()=>list(path,'飞书列出分表'),
+   async readRoleV3(id){
+     const label='飞书 v3 权限读取';
+     if(id)check(/^[A-Za-z0-9_-]{1,128}$/.test(id),'飞书 v3 角色 ID 格式无效');
+     const d=await call('/base/v3/bases/'+cfg.base+'/roles'+(id?'/'+encodeURIComponent(id):''),label);
+     return unwrapRoleV3(d.data);
+   },
    roles:()=>list(rolePath,'飞书读取自定义角色'),
    async updateRole(id,patch,{table,tableName}={}){
      check(ROLE.test(id??''),'飞书自定义角色标识无效');
@@ -308,12 +314,51 @@ export function feishu(cfg,fetcher=fetch){
  };
 }
 
+function unwrapRoleV3(v){
+ const parse=x=>{if(typeof x!=='string')return x;try{return JSON.parse(x);}catch{return null;}};
+ const data=parse(v);
+ if(data&&Object.hasOwn(data,'code')){
+   check(data.code===0,'飞书 v3 角色业务错误'+(Number.isInteger(data.code)?' / API '+data.code:''));
+   return parse(data.data);
+ }
+ return data;
+}
+
+async function probeSystemRoles(api){
+ const listed=await api.readRoleV3();
+ const rows=Array.isArray(listed)?listed:listed?.roles??listed?.items??listed?.role_list;
+ const safeKeys=['roles','items','role_list','role','role_config','config','role_id','id','role_name','role_type','type','name','table_rule_map','base_rule_map'];
+ const shape=x=>safeKeys.filter(k=>x&&Object.hasOwn(x,k)).join(',');
+ check(Array.isArray(rows),'飞书 v3 角色列表结构未识别；字段类别：'+shape(listed));
+ console.log('飞书 v3 角色列表已读；条目='+rows.length+'；首项字段类别='+shape(rows[0]));
+ const tables=(await api.tables()).filter(t=>t.table_id==='tblsoe9lILissDOZ'&&/^GH Project 6 · /.test(t.name));
+ check(tables.length===1,'无法唯一核对 Project #6 分表');
+ for(const type of ['editor','reader']){
+   const matches=rows.filter(r=>(r.role_type??r.type)===type);
+   check(matches.length===1,'未能唯一核实飞书系统角色：'+type);
+   const id=matches[0].role_id??matches[0].id;
+   check(typeof id==='string'&&id,'飞书系统角色标识缺失');
+   const data=await api.readRoleV3(id);
+   const full=data?.role_config??data?.role??data?.config??data;
+   const rule=full?.table_rule_map?.[tables[0].name]??full?.table_rule_map?.[tables[0].table_id];
+   console.log(type+'；角色字段类别='+shape(full)+'；目标表只读='+(rule?.perm==='read_only')+
+      '；视图只读='+(rule?.view_rule?.allow_edit===false&&rule?.view_rule?.visibility?.all_visible===true)+
+      '；记录可读='+(rule?.record_rule?.other_record_all_read===true)+'；字段可读='+(rule?.field_rule?.field_perm_mode==='all_read'));
+   check(rule?.perm==='read_only','未回读到 Project #6 的只读分表规则：'+type);
+ }
+ console.log('只读预检完成；未写入。');
+}
+
 export async function run(env=process.env,log=console.log){
  const expectedProject=env.GH_EXPECTED_PROJECT;
  check(/^[1-9]\d*$/.test(expectedProject??''),'必须指定一个 Project 编号');
  const apply=env.PROJECTS_SYNC_APPLY==='true', approvedPrivate=env.PROJECTS_PRIVATE_AUDIENCE_CONFIRMED==='true';
  const cfg={base:env.FEISHU_BASE_TOKEN,index:env.FEISHU_INDEX_TABLE_ID,host:env.FEISHU_BASE_HOST,
    appId:env.FEISHU_APP_ID,appSecret:env.FEISHU_APP_SECRET,githubToken:env.GH_PROJECTS_READ_TOKEN};
+ if(env.PROJECTS_SYSTEM_ROLES_PROBE==='true'){
+   check(!apply&&expectedProject==='6','角色预检只能只读核对 Project #6');
+   const api=feishu(cfg); await api.auth(); await probeSystemRoles(api); return;
+ }
  const sources=await snapshot(githubGraphql(cfg.githubToken),{expectedProject})
    .catch(()=>{throw new Stop('GitHub 项目快照读取失败；未写入');});
  const s=sources[0];
