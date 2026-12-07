@@ -343,8 +343,14 @@ export function feishu(cfg,fetcher=fetch){
  };
 }
 
+export function verifyAutoScope(automatic,projectNumber,parentNumber){
+ check(!automatic || (projectNumber==='6' && parentNumber===2435),
+   '自动同步只允许 Project #6 和父 Issue #2435；未写入');
+}
+
 export async function run(env=process.env,log=console.log){
- const expectedProject=env.GH_EXPECTED_PROJECT;
+ const automatic=env.PROJECTS_AUTO_SYNC==='true';
+ const expectedProject=automatic?'6':env.GH_EXPECTED_PROJECT;
  check(/^[1-9]\d*$/.test(expectedProject??''),'必须指定一个 Project 编号');
  const apply=env.PROJECTS_SYNC_APPLY==='true', approvedPrivate=env.PROJECTS_PRIVATE_AUDIENCE_CONFIRMED==='true';
  const cfg={base:env.FEISHU_BASE_TOKEN,index:env.FEISHU_INDEX_TABLE_ID,host:env.FEISHU_BASE_HOST,
@@ -353,6 +359,7 @@ export async function run(env=process.env,log=console.log){
    .catch(()=>{throw new Stop('GitHub 项目快照读取失败；未写入');});
  const s=sources[0];
  check(sources.length===1&&s.summaryIssues.length===1&&issueOK(s.summaryIssues[0]),'找不到单一公开父 Issue；未写入');
+ verifyAutoScope(automatic,expectedProject,s.summaryIssues[0].number);
  const nativeChildren=await makeAPI(cfg).children(REPO,s.summaryIssues[0].number)
    .catch(()=>{throw new Stop('GitHub 原生子 Issue 无法核对；未写入');});
  const p=projectPlan(s,nativeChildren,{apply,approvedPrivate});
