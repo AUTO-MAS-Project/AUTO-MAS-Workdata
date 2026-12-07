@@ -1,0 +1,69 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {createHmac} from 'node:crypto';
+import {receive} from './projects-webhook.mjs';
+import {verifyAutoScope} from './projects-sync.mjs';
+
+const env={GITHUB_WEBHOOK_SECRET:'synthetic-secret-0123456789-abcdefghijk',GITHUB_PROJECT_NODE_ID:'PVT_demo',
+ GITHUB_DISPATCH_TOKEN:'demo-writer'};
+const org={login:'AUTO-MAS-Project'};
+const item={action:'edited',organization:org,projects_v2_item:{project_node_id:'PVT_demo'}};
+const issue={action:'assigned',repository:{full_name:'AUTO-MAS-Project/AUTO-MAS',private:false},issue:{number:2468}};
+function req(event,payload,valid=true){
+ const body=JSON.stringify(payload);
+ const hmac=createHmac('sha256',env.GITHUB_WEBHOOK_SECRET).update(body).digest('hex');
+ return new Request('https://example.test/github/workdata',{method:'POST',
+  headers:{'x-github-event':event,'x-hub-signature-256':'sha256='+(valid?hmac:'0'.repeat(64))},body});
+}
+const parent={number:2435,html_url:'https://github.com/AUTO-MAS-Project/AUTO-MAS/issues/2435'};
+function simulate(response=parent,dispatch=204){
+ const hits=[];
+ return {hits,fetcher:async(url,params)=>{
+  hits.push([url,params]);
+  if(url.endsWith('/parent'))return response===null?new Response(null,{status:404}):Response.json(response);
+  return new Response(null,{status:dispatch});
+ }};
+}
+test('签名和 scope 通过后只发送固定 Project 编号，不发送事件私有内容',async()=>{
+ const x=simulate();
+ const r=await receive(req('projects_v2_item',{...item,privateField:'inbound-only'}),env,x.fetcher);
+ assert.equal(r.status,202);
+ assert.equal(x.hits.length,1);
+ assert.equal(x.hits[0][0],'https://api.github.com/repos/AUTO-MAS-Project/AUTO-MAS-Workdata/dispatches');
+ assert.deepEqual(JSON.parse(x.hits[0][1].body),{event_type:'workdata_project_changed',client_payload:{project_number:6}});
+ assert.equal(x.hits[0][1].headers.Authorization,'Bearer demo-writer');
+});
+test('错误签名、其他项目和其他组织不会触发',async()=>{
+ const x=simulate();
+ assert.equal((await receive(req('projects_v2_item',item,false),env,x.fetcher)).status,401);
+ assert.equal((await receive(req('projects_v2_item',{...item,projects_v2_item:{project_node_id:'PVT_other'}}),env,x.fetcher)).status,204);
+ assert.equal((await receive(req('projects_v2_item',{...item,organization:{login:'other'}}),env,x.fetcher)).status,204);
+ assert.equal(x.hits.length,0);
+});
+test('认领、取消认领、关单、重开都要先核对 GitHub 原生父 Issue',async()=>{
+ for(const action of ['assigned','unassigned','closed','reopened']){
+   const x=simulate();
+   assert.equal((await receive(req('issues',{...issue,action}),env,x.fetcher)).status,202);
+   assert.match(x.hits[0][0],/\/issues\/2468\/parent$/);
+   assert.equal(x.hits[0][1].headers.Authorization,undefined);
+   assert.equal(x.hits.length,2);
+ }
+ for(const p of [null,{...parent,number:2367},{...parent,html_url:'https://github.com/example/example/issues/2435'}]){
+   const x=simulate(p);
+   assert.equal((await receive(req('issues',issue),env,x.fetcher)).status,204);
+   assert.equal(x.hits.length,1);
+ }
+});
+test('签名 ping 不触发，超大内容拒绝，GitHub 不接收 dispatch 不误报',async()=>{
+ const x=simulate(parent,403);
+ assert.equal((await receive(req('ping',{}),env,x.fetcher)).status,204);
+ assert.equal((await receive(req('projects_v2_item',{...item,huge:'x'.repeat(1048576)}),env,x.fetcher)).status,413);
+ assert.equal((await receive(req('projects_v2_item',item),env,x.fetcher)).status,502);
+ assert.equal(x.hits.length,1);
+});
+test('自动写入绑死当前 Project 和既有父 Issue，手动流程不变',()=>{
+ assert.doesNotThrow(()=>verifyAutoScope(true,'6',2435));
+ assert.throws(()=>verifyAutoScope(true,'7',2435),/未写入/);
+ assert.throws(()=>verifyAutoScope(true,'6',9999),/未写入/);
+ assert.doesNotThrow(()=>verifyAutoScope(false,'7',9999));
+});
