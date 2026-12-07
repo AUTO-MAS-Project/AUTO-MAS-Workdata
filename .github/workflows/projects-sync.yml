@@ -7,7 +7,9 @@ on:
   schedule:
     # Daily repair also catches edits made directly in Feishu.
     - cron: '17 0 * * *'
-    - cron: '17 4,8,12,16,20 * * *'
+    # The other five minutes each hour, plus :17 outside the daily audit.
+    - cron: '7,27,37,47,57 * * * *'
+    - cron: '17 1-23 * * *'
   repository_dispatch:
     types: [workdata_project_changed]
   workflow_dispatch:
@@ -56,7 +58,7 @@ jobs:
       - name: 对账指定 Project
         env:
           GH_EXPECTED_PROJECT: ${{ inputs.project }}
-          PROJECTS_SKIP_UNCHANGED: ${{ github.event_name == 'repository_dispatch' || (github.event_name == 'schedule' && github.event.schedule == '17 4,8,12,16,20 * * *') }}
+          PROJECTS_SKIP_UNCHANGED: ${{ github.event_name == 'repository_dispatch' || (github.event_name == 'schedule' && github.event.schedule != '17 0 * * *') }}
           PROJECTS_AUTO_SYNC: ${{ github.event_name != 'workflow_dispatch' }}
           PROJECTS_SYNC_APPLY: ${{ github.event_name != 'workflow_dispatch' || inputs.apply }}
           PROJECTS_PRIVATE_AUDIENCE_CONFIRMED: ${{ github.event_name != 'workflow_dispatch' || inputs.private_audience_confirmed }}
