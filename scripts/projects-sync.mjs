@@ -138,7 +138,9 @@ function rolePatch(role,name) {
  if(current?.perm==='read_only'){
    const v=current.view_rule, r=current.record_rule, f=current.field_rule;
    check(v?.allow_edit===false && v.visibility?.all_visible===true &&
-     r?.other_record_all_read===true && noItems(r.record_operations) &&
+     obj(r) && (r.other_record_all_read===true || r.other_record_all_read==null) &&
+     Object.entries(r).every(([k,value])=>value==null || ['other_record_all_read','record_operations','edit_filter_rule_group','read_filter_rule_group'].includes(k)) &&
+     noItems(r.record_operations) &&
      noItems(r.edit_filter_rule_group) && noItems(r.read_filter_rule_group) &&
      f?.field_perm_mode==='all_read' && noItems(f.field_perms) &&
      noItems(f.allow_edit_and_modify_option_fields) && noItems(f.allow_edit_and_download_file_fields),
@@ -178,14 +180,18 @@ async function ensureSystemRoles(api,prior,name,{newTable=false}={}){
 
 function unwrapRoleV3(v){
  for(let i=0;i<5;i++){
-   if(typeof v==='string'){try{v=JSON.parse(v);}catch{return null;}continue;}
+   if(typeof v==='string'){
+     if(!v.trim())return null;
+     try{v=JSON.parse(v);}catch{throw new Stop('飞书 v3 角色响应编码无效');}
+     continue;
+   }
    if(v && !Array.isArray(v) && typeof v==='object'){
      if(Object.hasOwn(v,'code'))check(v.code===0,'飞书 v3 角色业务错误'+(Number.isInteger(v.code)?' / API '+v.code:''));
      if(Object.hasOwn(v,'data')){v=v.data;continue;}
    }
    return v;
  }
- return null;
+ throw new Stop('飞书 v3 角色响应嵌套过深');
 }
 
 export async function reconcile(api,cfg,plan,{apply=false, log=()=>{}}={}){

@@ -220,3 +220,15 @@ test('能读取飞书 v3 双层包装的角色列表，且不执行写操作',as
  assert.deepEqual(await api.roles(),rows);
  assert.equal(hits[1][1].method,'GET');
 });
+test('飞书界面配置已有两个只读角色，省略全读标记且无筛选时不写权限',async()=>{
+ const api=mock(),p=projectPlan(fixture(),native);
+ await reconcile(api,cfg,p,{apply:true});
+ for(const type of ['reader','editor']){
+   const rule=api.roleDB.find(r=>r.role_type===type).table_rule_map[p.tableName];
+   delete rule.record_rule.other_record_all_read;
+ }
+ const before=api.calls.length;
+ await reconcile(api,cfg,p);
+ await reconcile(api,cfg,p,{apply:true});
+ assert.equal(api.calls.length,before);
+});
