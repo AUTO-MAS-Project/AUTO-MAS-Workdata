@@ -334,8 +334,12 @@ async function probeSystemRoles(api){
  const raw=await api.readRoleV3(), outer=parse(raw.data), listed=unwrapRoleV3(raw.data);
  console.log('飞书 v3 响应轮廓：outer='+describe(raw)+'；data='+describe(outer)+'；inner='+describe(listed));
  const container=listed??outer??raw;
- const rows=Array.isArray(container)?container:container?.base_roles??container?.roles??container?.items??container?.role_list??container?.role_infos??container?.role_info_list??container?.list??Object.values(container).find(x=>Array.isArray(x)&&x.every(r=>typeof (r?.role_id??r?.roleId??r?.id)==='string'));
- check(Array.isArray(rows),'飞书 v3 角色列表结构未识别；字段类别：'+shape(listed));
+ const entries=Array.isArray(container)?container:container?.base_roles??container?.roles??container?.items??container?.role_list??container?.role_infos??container?.role_info_list??container?.list??Object.values(container).find(x=>Array.isArray(x)&&x.every(r=>typeof (r?.role_id??r?.roleId??r?.id)==='string'));
+ check(Array.isArray(entries),'飞书 v3 角色列表结构未识别；字段类别：'+shape(listed));
+ const norm=x=>unwrapRoleV3(x)??parse(x)??x;
+ const rows=entries.map(norm);
+ const detailKeys=x=>x&&typeof x==='object'?Object.values(x).slice(0,8).map(y=>describe(norm(y))).join('|'):'';
+ console.log('飞书 v3 角色项轮廓：'+entries.map((r,i)=>describe(r)+'→'+describe(rows[i])+'→'+detailKeys(rows[i])).join('；'));
  console.log('飞书 v3 角色列表已读；条目='+rows.length+'；首项字段类别='+shape(rows[0]));
  const tables=(await api.tables()).filter(t=>t.table_id==='tblsoe9lILissDOZ'&&/^GH Project 6 · /.test(t.name));
  check(tables.length===1,'无法唯一核对 Project #6 分表');
