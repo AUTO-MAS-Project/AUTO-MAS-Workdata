@@ -63,8 +63,8 @@ test('缺卡时停止，包括没有悬挂依赖的尾部任务',()=>{
 });
 test('前置、真实认领与取消状态映射，不暴露私有 PR',()=>{
  const s=fixture();
- s.tasks=[a,{...b,closedByPullRequestsReferences:[
-   {number:200,url:baseURL+'/pull/200',repository:repo},
+ s.tasks=[a,{...b,boardStatus:'In progress',closedByPullRequestsReferences:[
+   {number:200,url:baseURL+'/pull/200',state:'MERGED',repository:repo},
    {number:201,url:baseURL+'/pull/201',repository:{...repo,isPrivate:true}},
  ]}];
  const p=projectPlan(s,native), f=p.expected.get(b.url.toLowerCase());
@@ -72,6 +72,8 @@ test('前置、真实认领与取消状态映射，不暴露私有 PR',()=>{
  assert.equal(f['前置任务'],'#111');
  assert.equal(f['负责人'],'@tester');
  assert.equal(f['关联 PR 链接'],baseURL+'/pull/200');
+ assert.equal(f['Project 状态'],'In progress');
+ assert.equal(f['关联 PR 状态'],'AUTO-MAS-Project/AUTO-MAS#200 已合并');
  assert.equal(p.progress['完成数'],0);
 });
 test('预检不写；先写分表后公开索引；回读通过、重跑不重复',async()=>{
@@ -231,4 +233,24 @@ test('飞书界面配置已有两个只读角色，省略全读标记且无筛�
  await reconcile(api,cfg,p);
  await reconcile(api,cfg,p,{apply:true});
  assert.equal(api.calls.length,before);
+});
+
+test('已部署项目表先预检，不写；正式对账补状态字段且不重新建表',async()=>{
+ const api=mock(), p=projectPlan(fixture(),native);
+ await reconcile(api,cfg,p,{apply:true});
+ const table=api.live[0].table_id;
+ api.schemas.set(table,api.schemas.get(table).filter(f=>!['Project 状态','关联 PR 状态'].includes(f.field_name)));
+ const s=fixture();
+ s.tasks=[{...a,boardStatus:'Done',closedByPullRequestsReferences:[
+   {number:200,url:baseURL+'/pull/200',state:'MERGED',repository:repo},
+ ]},b];
+ const before=api.calls.length;
+ await reconcile(api,cfg,projectPlan(s,native));
+ assert.equal(api.calls.length,before);
+ await reconcile(api,cfg,projectPlan(s,native),{apply:true});
+ const row=api.rowsDB.get(table)[0].fields;
+ assert.equal(row['状态'],'待认领');
+ assert.equal(row['Project 状态'],'Done');
+ assert.equal(row['关联 PR 状态'],'AUTO-MAS-Project/AUTO-MAS#200 已合并');
+ assert.equal(api.live.length,1);
 });

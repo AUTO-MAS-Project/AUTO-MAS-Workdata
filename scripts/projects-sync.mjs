@@ -15,6 +15,7 @@ const OWNER = '负责人', STATUS = '状态', DEP = '前置任务';
 const ALLOWED_STATUS = ['待认领', '已认领', '已完成', '已取消', '已关闭（未确认完成）'];
 const INDEX = { [TITLE]:1, [PARENT]:1, [CHILD]:15, [SW]:7 };
 const METADATA = { [K]:1, [LINK]:15 };
+const STATE_COLUMNS = {'Project 状态':1, '关联 PR 状态':1};
 const ROW = { [TASK]:1, [PARENT]:1, [ISSUE]:15, [STATUS]:3, [OWNER]:1, [DEP]:1, [PR]:15, '关联 PR 链接':1 };
 
 class Stop extends Error {}
@@ -35,6 +36,7 @@ function publicPR(p) {
    /^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(repo) && Number.isSafeInteger(p.number) && p.number>0 &&
    p.url?.toLowerCase()===('https://github.com/'+repo+'/pull/'+p.number).toLowerCase();
 }
+const PR_STATE = {OPEN:'开放', CLOSED:'已关闭', MERGED:'已合并'};
 function status(x, hasOwner) {
  switch(x) {
    case 'completed': return '已完成';
@@ -72,6 +74,9 @@ export function projectPlan(source, nativeChildren, {apply=false, approvedPrivat
      [DEP]:task.blockedBy.filter(d=>byId.has(d.id)).map(d=>byId.get(d.id)).sort((a,b)=>a-b).map(n=>'#'+n).join('、')||null,
      [PR]:prs.length===1?link('#'+prs[0].number,prs[0].url):null,
      '关联 PR 链接':prs.map(p=>p.url).sort().join('\n')||null,
+     'Project 状态':typeof task.boardStatus==='string'?task.boardStatus.trim()||null:null,
+     '关联 PR 状态':prs.filter(p=>Object.hasOwn(PR_STATE,p.state)).sort((a,b)=>a.url.localeCompare(b.url))
+       .map(p=>p.repository.nameWithOwner+'#'+p.number+' '+PR_STATE[p.state]).join('\n')||null,
    };
    expected.set(task.url.toLowerCase(),fields);
  }
@@ -217,7 +222,7 @@ export async function reconcile(api,cfg,plan,{apply=false, log=()=>{}}={}){
  check(!bound||bound===table,'索引指向其他分表，未写入');
  if(table)check(!all.some(r=>r!==target&&url(r.fields?.[CHILD]).includes('table='+table)), '目标分表已绑定另一批次');
  const existing = table ? await readTable(api,table) : [];
- const ops=taskOps(existing,plan);
+ taskOps(existing,plan);
  const roles=await readSystemRoles(api);
  if(table)for(const role of roles)rolePatch(role,plan.tableName);
  if(!apply){
@@ -226,13 +231,16 @@ export async function reconcile(api,cfg,plan,{apply=false, log=()=>{}}={}){
  }
  const newTable=!table;
  if(!table){
-   table=await api.createTable(plan.tableName,Object.entries(ROW).map(([k,t])=>field(k,t)));
+   table=await api.createTable(plan.tableName,Object.entries({...ROW,...STATE_COLUMNS}).map(([k,t])=>field(k,t)));
    check(TABLE.test(table??'')&&table!==cfg.index,'飞书未确认新分表；请先重跑预检');
    check((await readTable(api,table)).length===0,'新分表非空，不覆盖已有记录');
  }
+ const taskSchema=schema(await api.fields(table),ROW);
+ for(const [k,t] of Object.entries(STATE_COLUMNS))if(!taskSchema.has(k))await api.createField(table,field(k,t));
+ const ops=taskOps(await readTable(api,table,{requireStateColumns:true}),plan);
  for(const fields of ops.create)await api.create(table,fields);
  for(const [id,fields] of ops.update)await api.update(table,id,fields);
- const verified=taskOps(await readTable(api,table),plan);
+ const verified=taskOps(await readTable(api,table,{requireStateColumns:true}),plan);
  check(!verified.create.length&&!verified.update.length,'飞书任务回读与计划不符；未更新索引');
  const confirmed=(await api.tables()).filter(t=>t.name===plan.tableName);
  check(confirmed.length===1 && confirmed[0].table_id===table,'飞书目标分表名或绑定已变化；不修改角色');
@@ -250,9 +258,14 @@ export async function reconcile(api,cfg,plan,{apply=false, log=()=>{}}={}){
  return {write:true};
 }
 
-async function readTable(api,table){
- schema(await api.fields(table),ROW);
- return api.rows(table,Object.keys(ROW));
+async function readTable(api,table,{requireStateColumns=false}={}){
+ const fields=schema(await api.fields(table),ROW);
+ const names=Object.keys(ROW);
+ for(const [k,t] of Object.entries(STATE_COLUMNS)){
+   check(fields.has(k)?fields.get(k).type===t:!requireStateColumns,'项目分表状态字段缺失或类型不符');
+   if(fields.has(k))names.push(k);
+ }
+ return api.rows(table,names);
 }
 function taskOps(rows,plan){
  const remaining=new Map(plan.expected), update=[], ids=new Set();

@@ -46,5 +46,17 @@ GitHub 原生子 Issue → 飞书派工分表。主仓不需要增加工作流�
 
 1. 把 `scripts/projects-webhook.mjs` 部署为 Cloudflare Worker（例如 `wrangler deploy scripts/projects-webhook.mjs --name auto-mas-workdata-webhook`）。入口为 Worker 的 HTTPS URL 加 `/github/workdata`。也可在兼容 Fetch/Web Crypto 的自管平台部署。不要把 Feishu 凭证交给 relay。
 2. 通过平台 Secret 设置 `GITHUB_WEBHOOK_SECRET`（生成至少 32 字符随机值）与 `GITHUB_DISPATCH_TOKEN`（仅对 Workdata 仓授权 Contents: write 的细粒度 token 或兼容凭证，供 [repository dispatch](https://docs.github.com/en/rest/repos/repos#create-a-repository-dispatch-event)；不授主仓写权限）。设置 `GITHUB_PROJECT_NODE_ID` 为 Project #6 的实际 GraphQL ID；例如有组织 Projects 读取权限的 GitHub CLI 可用 `gh project view 6 --owner AUTO-MAS-Project --format json --jq .id` 核对。不在仓库、日志或聊天中贴密钥。
-3. 在 AUTO-MAS-Project 组织侧使用相同签名密钥注册 HTTPS 接收端，开启 `projects_v2_item`、`projects_v2` 和 `issues`（组织级 Projects Webhook 仍处于公开预览；若采用 GitHub App，至少给组织 Projects: Read 和源仓 Issues: Read）。只发送所需事件。接收端会验证原始请求签名、组织和 Project node ID；Issue 事件只接受主仓公开工单，并用 GitHub 原生父级核对是否属于 #2435。GitHub webhook 不把私有事件原文转发给 Action。
-4. 实测分别在 GitHub 修改卡片、指派/取消指派、关单/重开：送达日志应为 202，Workdata 出现 `repository_dispatch` 运行且飞书回读一致。无关 Issue 及未授权 Project 应返回 204（不调度），坏签名应返回 401。失败可按 GitHub 投递日志重投，定时对账作兜底，不需要改主仓工作流。
+3. **组织端只配置一次**：如果现有组织 Webhook 找不到 Projects v2 两项，就改用安装在 AUTO-MAS-Project 的组织 GitHub App。给 App **组织 Projects: Read**、**仓库 Issues: Read 和 Pull requests: Read**；仓库访问只选主仓 AUTO-MAS。App 的入站权限和 Worker 用于唤醒 Workdata 的令牌分开。订阅以下六类，不选 Push、Issue relates to 或全部事件：（[GitHub 事件文档](https://docs.github.com/en/webhooks/webhook-events-and-payloads)）
+
+   | 事件 | 同步内容或触发范围 |
+   | --- | --- |
+   | `projects_v2_item` | #6 卡片变化，重读 Project 默认名为 Status 的字段 |
+   | `projects_v2` | #6 项目资料编辑 |
+   | `issues` | #2435 或其原生子 Issue 的认领、取消认领、编辑、关闭、重开 |
+   | `sub_issues` | #2435 添加或移除同仓子 Issue；删除事件用签名事件中的父 Issue 验证 |
+   | `issue_dependencies` | 本批次子 Issue 的前置关系新增或移除 |
+   | `pull_request` | 主仓公开 PR 打开、编辑、关闭、重开或切换草稿，重新读取 Issue 的 GitHub 关单关联；不推断文本提及关系 |
+
+   GitHub 用同一个 HTTPS URL、JSON 和签名密钥，保持 SSL 验证。只要一个来源负责每类事件；App 真实验收之后，让组织管理员停止旧 Hook 的重复投递。组织的 Projects 事件仍处于公开预览；项目过滤发生在 Worker 验签后，不会把原始负载或私有字段转发或写入公开 Actions 日志。
+
+4. 先验签名 ping 为 204，再各做一次受控的卡片字段变化、Issue 指派、添加子任务、增删前置、关联 PR 状态变化，核对对应投递 202、Workdata `repository_dispatch` 和飞书回读。无关 Issue 和非目标 Project 是 204，坏签名是 401，GitHub 拒绝触发不能报成功。只要 Project 和 GitHub 原生子 Issue 名册还没一致，就不会硬写；只有从已存在的飞书分表移除任务仍需要先人工对账，不会借事件自动删除历史记录。分表将 Project 状态、PR 状态和 Issue 认领/完成分列，PR 合并和看板 Done 都不会被当成 Issue 完成。

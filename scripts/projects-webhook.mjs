@@ -6,11 +6,31 @@ const API = 'https://api.github.com';
 const TARGET = '/repos/AUTO-MAS-Project/AUTO-MAS-Workdata/dispatches';
 const PARENT = 2435;
 const PROJECT_ACTIONS = new Set(['archived','converted','created','deleted','edited','reordered','restored']);
+const SUB_ISSUE_ACTIONS = new Set(['parent_issue_added','parent_issue_removed','sub_issue_added','sub_issue_removed']);
+const DEPENDENCY_ACTIONS = new Set(['blocked_by_added','blocked_by_removed','blocking_added','blocking_removed']);
+const PR_ACTIONS = new Set(['opened','edited','closed','reopened','converted_to_draft','ready_for_review']);
 const ISSUE_ACTIONS = new Set(['assigned','unassigned','closed','reopened','edited']);
 const MAX = 1024 * 1024;
 const goodNumber = x => Number.isSafeInteger(x) && x > 0;
 const eqName = (a,b) => typeof a==='string' && a.toLowerCase()===b;
 const headers = {'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'AUTO-MAS-Workdata'};
+
+const issueUrl = n => 'https://github.com/'+SOURCE+'/issues/'+n;
+function publicSourceRepo(repo){
+ return eqName(repo?.full_name,SOURCE)&&repo.private===false;
+}
+function sourceIssue(issue){
+ return goodNumber(issue?.number)&&!issue.pull_request&&eqName(issue.html_url,issueUrl(issue.number));
+}
+async function trackedIssue(number,fetcher){
+ if(number===PARENT)return true;
+ const res=await fetcher(API+'/repos/AUTO-MAS-Project/AUTO-MAS/issues/'+number+'/parent',
+   {headers,redirect:'error',signal:AbortSignal.timeout(3500)});
+ if(res.status===404)return false;
+ if(!res.ok)throw new Error('Parent lookup failed');
+ const parent=await res.json();
+ return parent?.number===PARENT&&eqName(parent.html_url,issueUrl(PARENT));
+}
 
 async function readCapped(request) {
  if(Number(request.headers.get('content-length'))>MAX)return null;
@@ -62,17 +82,28 @@ export async function receive(request,env,fetcher=fetch){
      if(!/^PVT_[A-Za-z0-9_-]+$/.test(env.GITHUB_PROJECT_NODE_ID??''))return status(503);
      if(id!==env.GITHUB_PROJECT_NODE_ID)return status(204);
    }else if(event==='issues'){
-     if(!eqName(body.repository?.full_name,SOURCE)||body.repository?.private!==false||
-        !ISSUE_ACTIONS.has(action)||!goodNumber(body.issue?.number)||body.issue?.pull_request)return status(204);
-     if(body.issue.number!==PARENT){
-       const url=API+'/repos/AUTO-MAS-Project/AUTO-MAS/issues/'+body.issue.number+'/parent';
-       // Public read only. The Workdata dispatch credential never leaves its target call.
-       const res=await fetcher(url,{headers,redirect:'error',signal:AbortSignal.timeout(3500)});
-       if(res.status===404)return status(204);
-       if(!res.ok)return status(502);
-       const parent=await res.json();
-       if(parent?.number!==PARENT||parent?.html_url!=='https://github.com/AUTO-MAS-Project/AUTO-MAS/issues/2435')return status(204);
-     }
+     if(!publicSourceRepo(body.repository)||!ISSUE_ACTIONS.has(action)||!goodNumber(body.issue?.number)||
+        body.issue?.pull_request||!await trackedIssue(body.issue.number,fetcher))return status(204);
+   }else if(event==='sub_issues'){
+     // On removal, the current REST parent has already changed. Use the signed former parent.
+     if(!eqName(body.organization?.login,ORG)||!SUB_ISSUE_ACTIONS.has(action)||
+        !publicSourceRepo(body.parent_issue_repo)||!sourceIssue(body.parent_issue)||
+        !sourceIssue(body.sub_issue)||body.parent_issue.number!==PARENT||
+        body.sub_issue.number===PARENT)return status(204);
+   }else if(event==='issue_dependencies'){
+     if(!eqName(body.organization?.login,ORG)||!DEPENDENCY_ACTIONS.has(action)||
+        !sourceIssue(body.blocked_issue)||!sourceIssue(body.blocking_issue)||
+        body.blocked_issue.number===body.blocking_issue.number||
+        body.blocked_issue.number===PARENT)return status(204);
+     // Only the blocked task's in-batch edges can affect the Feishu graph.
+     if(!await trackedIssue(body.blocked_issue.number,fetcher))return status(204);
+   }else if(event==='pull_request'){
+     const p=body.pull_request;
+     // An edit can REMOVE a closing link; forward a wake-up even if none remain.
+     // The job re-reads only the selected project's GitHub-confirmed PR links.
+     if(!publicSourceRepo(body.repository)||!PR_ACTIONS.has(action)||
+        !goodNumber(p?.number)||p.number!==body.number||
+        !eqName(p.html_url,'https://github.com/'+SOURCE+'/pull/'+p.number))return status(204);
    }else return status(204);
    if(typeof env.GITHUB_DISPATCH_TOKEN!=='string'||!env.GITHUB_DISPATCH_TOKEN.trim())return status(503);
    const dispatch=await fetcher(API+TARGET,{
