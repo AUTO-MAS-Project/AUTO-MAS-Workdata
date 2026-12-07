@@ -61,7 +61,9 @@ async function verified(raw,signature,secret){
  return crypto.subtle.verify('HMAC',key,bytes,raw);
 }
 
-export async function receive(request,env,fetcher=fetch){
+// Keep the runtime method bound; Workers may reject a detached native fetch.
+const runtimeFetch=(input,init)=>globalThis.fetch(input,init);
+export async function receive(request,env,fetcher=runtimeFetch){
  const path=new URL(request.url).pathname;
  const status=code=>new Response(null,{status:code});
  if(path!=='/github/workdata')return status(404);
