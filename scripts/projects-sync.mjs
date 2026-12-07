@@ -334,7 +334,7 @@ async function probeSystemRoles(api){
  const raw=await api.readRoleV3(), outer=parse(raw.data), listed=unwrapRoleV3(raw.data);
  console.log('飞书 v3 响应轮廓：outer='+describe(raw)+'；data='+describe(outer)+'；inner='+describe(listed));
  const container=listed??outer??raw;
- const rows=Array.isArray(container)?container:container?.roles??container?.items??container?.role_list??container?.role_infos??container?.role_info_list??container?.list??Object.values(container).find(x=>Array.isArray(x)&&x.every(r=>typeof (r?.role_id??r?.roleId??r?.id)==='string'));
+ const rows=Array.isArray(container)?container:container?.base_roles??container?.roles??container?.items??container?.role_list??container?.role_infos??container?.role_info_list??container?.list??Object.values(container).find(x=>Array.isArray(x)&&x.every(r=>typeof (r?.role_id??r?.roleId??r?.id)==='string'));
  check(Array.isArray(rows),'飞书 v3 角色列表结构未识别；字段类别：'+shape(listed));
  console.log('飞书 v3 角色列表已读；条目='+rows.length+'；首项字段类别='+shape(rows[0]));
  const tables=(await api.tables()).filter(t=>t.table_id==='tblsoe9lILissDOZ'&&/^GH Project 6 · /.test(t.name));
@@ -347,7 +347,7 @@ async function probeSystemRoles(api){
    const id=matches[0].role_id??matches[0].roleId??matches[0].id;
    check(typeof id==='string'&&id,'飞书系统角色标识缺失');
    const data=unwrapRoleV3((await api.readRoleV3(id)).data);
-   const full=data?.role_config??data?.role??data?.config??data;
+   const full=data?.base_role??data?.role_config??data?.role??data?.config??data;
    console.log(type+'；详情类型匹配='+(full?.role_type===type)+'；详情轮廓='+describe(data));
    const rule=full?.table_rule_map?.[tables[0].name]??full?.table_rule_map?.[tables[0].table_id];
    console.log(type+'；角色字段类别='+shape(full)+'；目标表只读='+(rule?.perm==='read_only')+
