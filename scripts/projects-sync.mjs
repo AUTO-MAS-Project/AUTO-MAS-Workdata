@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { collectPages, githubGraphql, snapshot } from './projects-preview.mjs';
 import { makeAPI } from './sync.mjs';
 
@@ -105,6 +106,54 @@ function schema(list, wanted){
  return map;
 }
 
+const ROLE = /^rol[A-Za-z0-9]{3,}$/;
+const READER = '普通用户';
+
+async function readReader(api) {
+ const roles=(await api.roles()).filter(r=>r?.role_name===READER);
+ check(roles.length===1 && ROLE.test(roles[0].role_id??'') && Array.isArray(roles[0].table_roles),
+   '未能唯一核实派工台的普通用户角色；不发布分表');
+ const role=roles[0], ids=new Set();
+ for(const row of role.table_roles){
+   check(TABLE.test(row?.table_id??'') && [0,1,2,4].includes(row.table_perm) && !ids.has(row.table_id),
+     '角色分表权限列表不完整或重复；不修改');
+   ids.add(row.table_id);
+ }
+ return role;
+}
+
+function readerPlan(role,table) {
+ const current=role.table_roles.find(r=>r.table_id===table);
+ const empty = v => v == null || typeof v==='object' && !Object.keys(v).length;
+ const noFilter = v => empty(v) || Array.isArray(v?.conditions) && v.conditions.length===0;
+ if(current?.table_perm===1){
+   check(current.view_perm===1 && ['rec_rule','other_rec_rule'].every(k=>noFilter(current[k])) &&
+      ['field_perm','view_rules','field_action_rules'].every(k=>empty(current[k])),
+      '项目分表已有自定义阅读范围；保留原配置，不自动修改');
+   return null;
+ }
+ check(!current || current.table_perm===0,'项目分表已有更高权限；保留原配置，不自动修改');
+ const next={table_id:table,table_perm:1,view_perm:1,rec_rule:{},field_perm:{},view_rules:{}};
+ const table_roles=current?role.table_roles.map(r=>r===current?next:r):[...role.table_roles,next];
+ check(table_roles.length<=100,'超过飞书角色权限接口的分表上限；未修改');
+ return {role_name:role.role_name,table_roles};
+}
+
+async function ensureReader(api,role,table){
+ const unchanged=r=>({...r,table_roles:r.table_roles.filter(x=>x.table_id!==table).sort((a,b)=>a.table_id.localeCompare(b.table_id))});
+ const fresh=await readReader(api);
+ const prior=role.table_roles.find(r=>r.table_id===table);
+ const latest=fresh.table_roles.find(r=>r.table_id===table);
+ check(isDeepStrictEqual(unchanged(fresh),unchanged(role)) && (!prior || isDeepStrictEqual(prior,latest)),
+   '普通用户权限刚发生变化；未修改，先重跑预检');
+ const patch=readerPlan(fresh,table);
+ if(!patch)return;
+ await api.updateRole(fresh.role_id,patch);
+ const after=await readReader(api);
+ check(isDeepStrictEqual(unchanged(fresh),unchanged(after)) && readerPlan(after,table)===null,
+   '飞书权限回读不符；未更新索引，请管理员核对角色');
+}
+
 export async function reconcile(api,cfg,plan,{apply=false}={}){
  const indexSchema=schema(await api.fields(cfg.index),INDEX);
  const optional=Object.entries(METADATA).filter(([k,t])=>{
@@ -129,6 +178,8 @@ export async function reconcile(api,cfg,plan,{apply=false}={}){
  if(table)check(!all.some(r=>r!==target&&url(r.fields?.[CHILD]).includes('table='+table)), '目标分表已绑定另一批次');
  const existing = table ? await readTable(api,table) : [];
  const ops=taskOps(existing,plan);
+ const role=await readReader(api);
+ if(table)readerPlan(role,table);
  if(!apply) return {write:false};
  if(!table){
    table=await api.createTable(plan.tableName,Object.entries(ROW).map(([k,t])=>field(k,t)));
@@ -139,6 +190,7 @@ export async function reconcile(api,cfg,plan,{apply=false}={}){
  for(const [id,fields] of ops.update)await api.update(table,id,fields);
  const verified=taskOps(await readTable(api,table),plan);
  check(!verified.create.length&&!verified.update.length,'飞书任务回读与计划不符；未更新索引');
+ await ensureReader(api,role,table);
  for(const [k,t] of Object.entries(METADATA))if(!indexSchema.has(k))await api.createField(cfg.index,field(k,t));
  const desired={...plan.indexFields,[CHILD]:link('打开项目任务表','https://'+cfg.host+'/base/'+cfg.base+'?table='+table)};
  for(const k of Object.keys(plan.progress))if(available.includes(k))desired[k]=plan.progress[k];
@@ -175,6 +227,7 @@ export function feishu(cfg,fetcher=fetch){
    '飞书配置不完整');
  const root='https://open.feishu.cn/open-apis';
  const path='/bitable/v1/apps/'+cfg.base+'/tables';
+ const rolePath='/base/v2/apps/'+cfg.base+'/roles';
  let token;
  async function call(resource,label,method='GET',body){
    const res=await fetcher(root+resource,{method,headers:{
@@ -183,7 +236,7 @@ export function feishu(cfg,fetcher=fetch){
      redirect:'error',signal:AbortSignal.timeout(15000)}).catch(()=>null);
    check(res,label+'请求失败或超时');
    const d=await res.json().catch(()=>null);
-   const knownScopes=new Set(['base:table:read','base:table:create','base:field:read','base:field:create','base:record:retrieve','base:record:create','base:record:update','base:record:read','bitable:app','bitable:app:readonly']);
+   const knownScopes=new Set(['base:table:read','base:table:create','base:field:read','base:field:create','base:record:retrieve','base:record:create','base:record:update','base:record:read','base:role:read','base:role:update','bitable:app','bitable:app:readonly']);
    const violations=d?.error?.permission_violations;
    const scopes=d?.code===99991672&&Array.isArray(violations)
      ? [...new Set(violations.filter(v=>v?.type==='action_scope_required'&&knownScopes.has(v.subject)).map(v=>v.subject))].sort() : [];
@@ -212,6 +265,11 @@ export function feishu(cfg,fetcher=fetch){
      token=d.tenant_access_token;
    },
    tables:()=>list(path,'飞书列出分表'),
+   roles:()=>list(rolePath,'飞书读取自定义角色'),
+   async updateRole(id,patch){
+     check(ROLE.test(id??''),'飞书自定义角色标识无效');
+     await call(rolePath+'/'+id,'飞书更新项目分表的角色权限','PUT',patch);
+   },
    fields: t=>list(path+'/'+t+'/fields','飞书读取字段'),
    rows: (t,names)=>list(path+'/'+t+'/records/search','飞书读取记录',{field_names:names,automatic_fields:false}),
    async createField(t,f){await call(path+'/'+t+'/fields','飞书新增项目字段','POST',f);},
@@ -240,7 +298,7 @@ export async function run(env=process.env,log=console.log){
  const api=feishu(cfg);
  await api.auth();
  await reconcile(api,cfg,p,{apply});
- log(apply?'项目分表和索引已回读确认。':'项目分表和索引预检通过；未写入。');
+ log(apply?'项目分表、普通用户只读权限和索引已回读确认。':'项目分表、普通用户角色读取和索引预检通过；未写入。');
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url)
