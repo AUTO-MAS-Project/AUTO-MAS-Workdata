@@ -42,7 +42,6 @@ jobs:
           persist-credentials: false
       - name: 对账指定 Project
         env:
-          PROJECTS_SYSTEM_ROLES_PROBE: ${{ github.ref_name == 'fix/feishu-system-roles' }}
           GH_EXPECTED_PROJECT: ${{ inputs.project }}
           PROJECTS_SYNC_APPLY: ${{ inputs.apply }}
           PROJECTS_PRIVATE_AUDIENCE_CONFIRMED: ${{ inputs.private_audience_confirmed }}
