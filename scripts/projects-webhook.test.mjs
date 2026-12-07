@@ -158,3 +158,19 @@ test('Worker 转发日志只记录固定类别，不泄露异常消息',async()=
    assert.deepEqual(lines,[['workdata_dispatch_transport','receiver'],['workdata_dispatch_transport','tls'],['workdata_dispatch_transport','type_error']]);
  }finally{console.warn=original;}
 });
+
+test('兼容旧版 Workers 且不跟随 GitHub 重定向',async()=>{
+ const x=simulate(parent,302);
+ const reply=await receive(req('issues',issue),env,x.fetcher);
+ assert.equal(reply.status,502);
+ assert.equal(x.hits.length,2);
+ assert.equal(x.hits[0][1].redirect,'manual');
+ assert.equal(x.hits[1][1].redirect,'manual');
+ const y=simulate();
+ const parentRedirect=await receive(req('issues',issue),env,async(url,params)=>{
+   y.hits.push([url,params]);
+   return new Response(null,{status:302,headers:{Location:'https://example.test/never-reached'}});
+ });
+ assert.equal(parentRedirect.status,502);
+ assert.equal(y.hits.length,1);
+});
