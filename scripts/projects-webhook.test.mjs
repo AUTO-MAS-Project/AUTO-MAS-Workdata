@@ -67,3 +67,49 @@ test('自动写入绑死当前 Project 和既有父 Issue，手动流程不变',
  assert.throws(()=>verifyAutoScope(true,'6',9999),/未写入/);
  assert.doesNotThrow(()=>verifyAutoScope(false,'7',9999));
 });
+const ghIssue = number => ({number,html_url:`https://github.com/AUTO-MAS-Project/AUTO-MAS/issues/${number}`});
+test('子 Issue 添加与移除使用签名中的父对象，而非变更后的 REST 父级',async()=>{
+ const payload={organization:org,parent_issue_repo:issue.repository,parent_issue:ghIssue(2435),sub_issue:ghIssue(2468)};
+ for(const action of ['parent_issue_added','parent_issue_removed','sub_issue_added','sub_issue_removed']){
+   const x=simulate(null);
+   assert.equal((await receive(req('sub_issues',{...payload,action}),env,x.fetcher)).status,202);
+   assert.equal(x.hits.length,1);
+ }
+ const x=simulate();
+ for(const bad of [{parent_issue:ghIssue(2367)},{parent_issue_repo:{...issue.repository,private:true}},
+   {sub_issue:{...ghIssue(2468),html_url:'https://github.com/other/repo/issues/2468'}}]){
+   assert.equal((await receive(req('sub_issues',{...payload,action:'parent_issue_removed',...bad}),env,x.fetcher)).status,204);
+ }
+ assert.equal(x.hits.length,0);
+});
+test('前置增删只核对受阻任务，外部或非本批次任务不触发',async()=>{
+ const payload={organization:org,blocked_issue:ghIssue(2453),blocking_issue:ghIssue(2468)};
+ for(const action of ['blocked_by_added','blocked_by_removed','blocking_added','blocking_removed']){
+   const x=simulate();
+   assert.equal((await receive(req('issue_dependencies',{...payload,action}),env,x.fetcher)).status,202);
+   assert.match(x.hits[0][0],/issues\/2453\/parent$/);
+   assert.equal(x.hits[0][1].headers.Authorization,undefined);
+ }
+ const x=simulate(null);
+ assert.equal((await receive(req('issue_dependencies',{...payload,action:'blocked_by_added'}),env,x.fetcher)).status,204);
+ assert.equal(x.hits.length,1);
+ const y=simulate();
+ assert.equal((await receive(req('issue_relates_to',{...payload,action:'blocked_by_added'}),env,y.fetcher)).status,204);
+ assert.equal(y.hits.length,0);
+});
+test('主仓公开 PR 变更仅触发重新对账，不传 PR 内容、状态或关闭指令',async()=>{
+ const payload={repository:issue.repository,number:2459,pull_request:{
+   number:2459,html_url:'https://github.com/AUTO-MAS-Project/AUTO-MAS/pull/2459',body:'never forwarded',
+ }};
+ for(const action of ['opened','edited','closed','reopened','ready_for_review','converted_to_draft']){
+   const x=simulate();
+   assert.equal((await receive(req('pull_request',{...payload,action}),env,x.fetcher)).status,202);
+   assert.equal(x.hits.length,1);
+   assert.deepEqual(JSON.parse(x.hits[0][1].body),{event_type:'workdata_project_changed',client_payload:{project_number:6}});
+ }
+ const x=simulate();
+ for(const bad of [{repository:{...issue.repository,private:true}},{number:9},{action:'synchronize'}]){
+   assert.equal((await receive(req('pull_request',{...payload,action:'edited',...bad}),env,x.fetcher)).status,204);
+ }
+ assert.equal(x.hits.length,0);
+});

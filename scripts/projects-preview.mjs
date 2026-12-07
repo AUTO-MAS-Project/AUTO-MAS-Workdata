@@ -8,7 +8,7 @@ const REPO='repository{nameWithOwner isPrivate}';
 const PR='id url number state '+REPO;
 const FIND=`query($org:String!,$after:String){organization(login:$org){login projectsV2(first:30,after:$after){nodes{id number title url closed public} ${PAGE}}}}`;
 const TARGET=`query($org:String!,$number:Int!){organization(login:$org){login projectV2(number:$number){id number title url closed public}}}`;
-const CARDS=`query($id:ID!,$after:String){node(id:$id){... on ProjectV2{id items(first:40,after:$after){nodes{id type isArchived content{__typename ... on Issue{id} ... on PullRequest{${PR}} ... on DraftIssue{id}}} ${PAGE}}}}}`;
+const CARDS=`query($id:ID!,$after:String){node(id:$id){... on ProjectV2{id items(first:40,after:$after){nodes{id type isArchived boardStatus:fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id} ... on PullRequest{${PR}} ... on DraftIssue{id}}} ${PAGE}}}}}`;
 const ISSUE=`query($id:ID!){node(id:$id){... on Issue{id number url title state stateReason ${REPO} parent{id}
 assignees(first:20){nodes{login} ${PAGE}}
 blockedBy(first:20){nodes{id url ${REPO}} ${PAGE}}
@@ -128,7 +128,7 @@ export async function snapshot(query,{expectedProject}={}){
          return d.node[field];
        },x[field]),v=>field==='assignees'?v.login:v.id);
      }
-     issues.push({...x,...values,completion:completion(x)});
+     issues.push({...x,...values,boardStatus:card.boardStatus?.name??null,completion:completion(x)});
    }
    result.push({project,...planGraph(issues),draftCount:cards.filter(c=>c.content.__typename==='DraftIssue').length,standalonePRCount:cards.filter(c=>c.content.__typename==='PullRequest').length});
  }
