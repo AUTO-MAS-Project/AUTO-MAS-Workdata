@@ -1,0 +1,54 @@
+name: GitHub Projects → 飞书项目分表
+on:
+  pull_request:
+    paths:
+      - 'scripts/*.mjs'
+      - '.github/workflows/projects-sync.yml'
+  workflow_dispatch:
+    inputs:
+      project:
+        description: 要核对的组织 Project 编号
+        type: string
+        required: true
+      apply:
+        description: 正式写飞书（不勾选仅校验）
+        type: boolean
+        default: false
+      private_audience_confirmed:
+        description: 已核实飞书读者均获该 GitHub Project 授权
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: node --test scripts/*.test.mjs
+  sync:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AUTO-MAS-Project/AUTO-MAS-Workdata' && github.ref_name == github.event.repository.default_branch
+    concurrency:
+      group: feishu-dispatch-sync
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: 对账指定 Project
+        env:
+          GH_EXPECTED_PROJECT: ${{ inputs.project }}
+          PROJECTS_SYNC_APPLY: ${{ inputs.apply }}
+          PROJECTS_PRIVATE_AUDIENCE_CONFIRMED: ${{ inputs.private_audience_confirmed }}
+          GH_PROJECTS_READ_TOKEN: ${{ secrets.GH_PROJECTS_READ_TOKEN }}
+          FEISHU_BASE_HOST: ${{ vars.FEISHU_BASE_HOST }}
+          FEISHU_APP_ID: ${{ vars.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_BASE_TOKEN: ${{ secrets.FEISHU_BASE_TOKEN }}
+          FEISHU_INDEX_TABLE_ID: ${{ secrets.FEISHU_INDEX_TABLE_ID }}
+        run: node scripts/projects-sync.mjs
