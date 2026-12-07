@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import {projectPlan,reconcile,feishu} from './projects-sync.mjs';
+import {projectPlan,reconcile,feishu,planFingerprint,matchedCheckpoint} from './projects-sync.mjs';
 
 const repo={nameWithOwner:'AUTO-MAS-Project/AUTO-MAS',isPrivate:false};
 const baseURL='https://github.com/'+repo.nameWithOwner;
@@ -253,4 +253,38 @@ test('已部署项目表先预检，不写；正式对账补状态字段且不�
  assert.equal(row['Project 状态'],'Done');
  assert.equal(row['关联 PR 状态'],'AUTO-MAS-Project/AUTO-MAS#200 已合并');
  assert.equal(api.live.length,1);
+});
+
+test('相同快照跨行序稳定、变更状态会失配，成功后才能命中指纹',async()=>{
+ const api=mock(),p=projectPlan(fixture(),native);
+ const checkpoint=planFingerprint(p);
+ assert.equal(planFingerprint({...p,expected:new Map([...p.expected].reverse())}),checkpoint);
+ assert.notEqual(planFingerprint({...p,progress:{...p.progress,'完成数':99}}),checkpoint);
+ assert.equal(await matchedCheckpoint(api,cfg,p,checkpoint),false);
+ await reconcile(api,cfg,p,{apply:true,checkpoint});
+ assert.equal(await matchedCheckpoint(api,cfg,p,checkpoint),true);
+ const index=api.rowsDB.get(cfg.index)[1].fields;
+ const link=index['打开子 Issue 表'];
+ index['打开子 Issue 表']={...link,link:link.link.replace('tblDemoTasks','tblOtherTasks')};
+ assert.equal(await matchedCheckpoint(api,cfg,p,checkpoint),false);
+ index['打开子 Issue 表']=link;
+ const stamp=index['Workdata 同步指纹'];
+ index['Workdata 同步指纹']=stamp.split(':')[0]+':'+(Date.now()-27*60*60*1000);
+ assert.equal(await matchedCheckpoint(api,cfg,p,checkpoint),false);
+ index['Workdata 同步指纹']=stamp;
+ index['同步 GitHub']=true;
+ assert.equal(await matchedCheckpoint(api,cfg,p,checkpoint),false);
+});
+test('部分写入失败会让旧指纹失效，即使源数据改回原样也不能跳过',async()=>{
+ const api=mock(),p=projectPlan(fixture(),native);
+ const old=planFingerprint(p);
+ await reconcile(api,cfg,p,{apply:true,checkpoint:old});
+ const p2={...p,expected:new Map([...p.expected].map(([k,v])=>[k,{...v,'负责人':'@changed'}]))};
+ const update=api.update;
+ api.update=async(t,id,f)=>{await update(t,id,f);if(t!==cfg.index)throw new Error('partial write');};
+ await assert.rejects(reconcile(api,cfg,p2,{apply:true,checkpoint:planFingerprint(p2)}),/partial write/);
+ assert.equal(await matchedCheckpoint(api,cfg,p,old),false);
+ api.update=update;
+ await reconcile(api,cfg,p,{apply:true,checkpoint:old});
+ assert.equal(await matchedCheckpoint(api,cfg,p,old),true);
 });
