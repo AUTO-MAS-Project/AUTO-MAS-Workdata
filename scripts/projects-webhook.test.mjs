@@ -113,3 +113,22 @@ test('主仓公开 PR 变更仅触发重新对账，不传 PR 内容、状态或
  }
  assert.equal(x.hits.length,0);
 });
+
+test('生产 handler 保留要求正确 receiver 的运行时 fetch',async()=>{
+ const original=globalThis.fetch;
+ let called=false;
+ try{
+   globalThis.fetch=function(url,options){
+     assert.equal(this,globalThis);
+     assert.match(url,/\/dispatches$/);
+     assert.equal(options.method,'POST');
+     called=true;
+     return Promise.resolve(new Response(null,{status:204}));
+   };
+   const reply=await receive(req('issues',{...issue,issue:{number:2435}}),env);
+   assert.equal(reply.status,202);
+   assert.equal(called,true);
+ } finally {
+   globalThis.fetch=original;
+ }
+});
