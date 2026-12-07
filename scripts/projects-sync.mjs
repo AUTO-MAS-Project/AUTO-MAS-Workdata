@@ -315,13 +315,15 @@ export function feishu(cfg,fetcher=fetch){
 }
 
 function unwrapRoleV3(v){
- const parse=x=>{if(typeof x!=='string')return x;try{return JSON.parse(x);}catch{return null;}};
- const data=parse(v);
- if(data&&Object.hasOwn(data,'code')){
-   check(data.code===0,'飞书 v3 角色业务错误'+(Number.isInteger(data.code)?' / API '+data.code:''));
-   return parse(data.data);
+ for(let i=0;i<5;i++){
+   if(typeof v==='string'){try{v=JSON.parse(v);}catch{return null;}continue;}
+   if(v && !Array.isArray(v) && typeof v==='object'){
+     if(Object.hasOwn(v,'code'))check(v.code===0,'飞书 v3 角色业务错误'+(Number.isInteger(v.code)?' / API '+v.code:''));
+     if(Object.hasOwn(v,'data')){v=v.data;continue;}
+   }
+   return v;
  }
- return data;
+ return null;
 }
 
 async function probeSystemRoles(api){
@@ -338,12 +340,15 @@ async function probeSystemRoles(api){
  const tables=(await api.tables()).filter(t=>t.table_id==='tblsoe9lILissDOZ'&&/^GH Project 6 · /.test(t.name));
  check(tables.length===1,'无法唯一核对 Project #6 分表');
  for(const type of ['editor','reader']){
-   const matches=rows.filter(r=>(r.role_type??r.type)===type);
+   const label=type==='editor'?'编辑者':'阅读者';
+   const matches=rows.filter(r=>(r.role_type??r.type)===type || (r.role_name??r.name)===label);
+   console.log(type+'；候选数='+matches.length+'；已明确类型='+matches.some(r=>(r.role_type??r.type)===type));
    check(matches.length===1,'未能唯一核实飞书系统角色：'+type);
    const id=matches[0].role_id??matches[0].id;
    check(typeof id==='string'&&id,'飞书系统角色标识缺失');
    const data=unwrapRoleV3((await api.readRoleV3(id)).data);
    const full=data?.role_config??data?.role??data?.config??data;
+   console.log(type+'；详情类型匹配='+(full?.role_type===type)+'；详情轮廓='+describe(data));
    const rule=full?.table_rule_map?.[tables[0].name]??full?.table_rule_map?.[tables[0].table_id];
    console.log(type+'；角色字段类别='+shape(full)+'；目标表只读='+(rule?.perm==='read_only')+
       '；视图只读='+(rule?.view_rule?.allow_edit===false&&rule?.view_rule?.visibility?.all_visible===true)+
