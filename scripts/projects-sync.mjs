@@ -219,15 +219,6 @@ export async function reconcile(api,cfg,plan,{apply=false, log=()=>{}}={}){
  const existing = table ? await readTable(api,table) : [];
  const ops=taskOps(existing,plan);
  const roles=await readSystemRoles(api);
- if(!apply&&table){
-   for(const role of roles){
-     const x=role.table_rule_map[plan.tableName]?.record_rule;
-     log('系统角色 '+role.role_type+'；记录规则='+(x==null?'省略':'存在')+
-       '；全读标记='+(x?.other_record_all_read===true?'开启':x?.other_record_all_read===false?'关闭':'省略')+
-       '；读筛选='+!noItems(x?.read_filter_rule_group)+'；写筛选='+!noItems(x?.edit_filter_rule_group)+
-       '；已有记录操作='+!noItems(x?.record_operations));
-   }
- }
  if(table)for(const role of roles)rolePatch(role,plan.tableName);
  if(!apply){
    log(table&&roles.every(r=>rolePatch(r,plan.tableName)===null)?'编辑者和阅读者的分表只读配置均已回读。':'已核对编辑者和阅读者；正式运行时需配置项目分表只读。');

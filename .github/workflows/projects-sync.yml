@@ -30,7 +30,7 @@ jobs:
       - run: node --test scripts/*.test.mjs
   sync:
     needs: verify
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AUTO-MAS-Project/AUTO-MAS-Workdata' && (github.ref_name == github.event.repository.default_branch || (github.ref_name == 'fix/feishu-system-roles' && !inputs.apply && inputs.project == '6'))
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AUTO-MAS-Project/AUTO-MAS-Workdata' && github.ref_name == github.event.repository.default_branch
     concurrency:
       group: feishu-dispatch-sync
       cancel-in-progress: false
