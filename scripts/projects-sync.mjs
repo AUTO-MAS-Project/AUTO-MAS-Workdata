@@ -133,7 +133,7 @@ function readerPlan(role,table) {
    return null;
  }
  check(!current || current.table_perm===0,'项目分表已有更高权限；保留原配置，不自动修改');
- const next={table_id:table,table_perm:1,view_perm:1,rec_rule:{},field_perm:{},view_rules:{}};
+ const next={table_id:table,table_perm:1,view_perm:1};
  const table_roles=current?role.table_roles.map(r=>r===current?next:r):[...role.table_roles,next];
  check(table_roles.length<=100,'超过飞书角色权限接口的分表上限；未修改');
  return {role_name:role.role_name,table_roles};
@@ -268,7 +268,13 @@ export function feishu(cfg,fetcher=fetch){
    roles:()=>list(rolePath,'飞书读取自定义角色'),
    async updateRole(id,patch){
      check(ROLE.test(id??''),'飞书自定义角色标识无效');
-     await call(rolePath+'/'+id,'飞书更新项目分表的角色权限','PUT',patch);
+     const allowed=new Set(['table_id','table_perm','rec_rule','other_rec_rule','field_perm','allow_add_record','allow_delete_record','view_perm','view_rules','field_action_rules']);
+     const table_roles=patch.table_roles.map(({table_name,...entry})=>{
+       const pairs=Object.entries(entry).filter(([,v])=>v!=null);
+       check(pairs.every(([k])=>allowed.has(k)),'飞书返回了无法安全透传的权限字段；未写入');
+       return Object.fromEntries(pairs);
+     });
+     await call(rolePath+'/'+id,'飞书更新项目分表的角色权限','PUT',{role_name:patch.role_name,table_roles});
    },
    fields: t=>list(path+'/'+t+'/fields','飞书读取字段'),
    rows: (t,names)=>list(path+'/'+t+'/records/search','飞书读取记录',{field_names:names,automatic_fields:false}),
