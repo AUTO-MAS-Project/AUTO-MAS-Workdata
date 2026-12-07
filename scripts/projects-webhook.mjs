@@ -63,6 +63,18 @@ async function verified(raw,signature,secret){
 
 // Keep the runtime method bound; Workers may reject a detached native fetch.
 const runtimeFetch=(input,init)=>globalThis.fetch(input,init);
+// Match only to fixed categories. Never log exception messages: runtimes can
+// include the Authorization header value in errors raised by Headers/fetch.
+function transportKind(error){
+ let message=typeof error?.message==='string'?error.message:'';
+ if(['AbortError','TimeoutError'].includes(error?.name))return 'timeout';
+ if(/illegal invocation|incompatible receiver/i.test(message))return 'receiver';
+ if(/redirect/i.test(message))return 'redirect';
+ if(/dns|resolve|ENOTFOUND/i.test(message))return 'dns';
+ if(/tls|certificate|ssl/i.test(message))return 'tls';
+ if(/connection|network|socket|fetch failed|ECONN/i.test(message))return 'network';
+ return error?.name==='TypeError'?'type_error':'unknown';
+}
 export async function receive(request,env,fetcher=runtimeFetch){
  const path=new URL(request.url).pathname;
  const status=code=>new Response(null,{status:code});
@@ -111,15 +123,37 @@ export async function receive(request,env,fetcher=runtimeFetch){
         !eqName(p.html_url,'https://github.com/'+SOURCE+'/pull/'+p.number))return status(204);
    }else return status(204);
    if(typeof env.GITHUB_DISPATCH_TOKEN!=='string'||!env.GITHUB_DISPATCH_TOKEN.trim())return status(503);
+   const token=env.GITHUB_DISPATCH_TOKEN.trim();
+   // An embedded newline, pasted "Bearer " prefix, or non-ASCII character
+   // cannot be part of a GitHub PAT. Reject without echoing any of it.
+   if(!/^[A-Za-z0-9_-]+$/.test(token)){
+     console.warn('workdata_dispatch_config','token_format');
+     return status(503);
+   }
+   let dispatchHeaders;
+   let signal;
+   try{
+     dispatchHeaders={...headers,'Authorization':'Bearer '+token,'Content-Type':'application/json'};
+     new Headers(dispatchHeaders);
+   }catch{
+     console.warn('workdata_dispatch_config','headers');
+     return status(502);
+   }
+   try{
+     signal=AbortSignal.timeout(3500);
+   }catch{
+     console.warn('workdata_dispatch_config','timeout_setup');
+     return status(502);
+   }
    let dispatch;
    try{
      dispatch=await fetcher(API+TARGET,{
-     method:'POST',headers:{...headers,'Authorization':'Bearer '+env.GITHUB_DISPATCH_TOKEN,'Content-Type':'application/json'},
-     body:JSON.stringify({event_type:'workdata_project_changed',client_payload:{project_number:6}}),
-     redirect:'error',signal:AbortSignal.timeout(3500)
+       method:'POST',headers:dispatchHeaders,
+       body:JSON.stringify({event_type:'workdata_project_changed',client_payload:{project_number:6}}),
+       redirect:'error',signal
      });
    }catch(error){
-     console.warn('workdata_dispatch_transport', ['AbortError','TimeoutError'].includes(error?.name)?'timeout':'failed');
+     console.warn('workdata_dispatch_transport',transportKind(error));
      return status(502);
    }
    if(dispatch.status!==204){
