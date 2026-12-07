@@ -106,64 +106,92 @@ function schema(list, wanted){
  return map;
 }
 
-const ROLE = /^rol[A-Za-z0-9]{3,}$/;
-const READER = '普通用户';
+const ROLE = /^[A-Za-z0-9_-]{1,128}$/;
+const SYSTEM_ROLES = ['editor','reader'];
+const obj = x => !!x && typeof x==='object' && !Array.isArray(x);
+const readonly = () => ({
+ perm:'read_only',
+ view_rule:{allow_edit:false,visibility:{all_visible:true}},
+ record_rule:{record_operations:[],other_record_all_read:true},
+ field_rule:{field_perm_mode:'all_read'},
+});
+const noItems = x => x==null || (Array.isArray(x) || obj(x)) && !Object.keys(x).length;
 
-async function readReader(api) {
- const roles=(await api.roles()).filter(r=>r?.role_name===READER);
- check(roles.length===1 && ROLE.test(roles[0].role_id??'') && Array.isArray(roles[0].table_roles),
-   '未能唯一核实派工台的普通用户角色；不发布分表');
- const role=roles[0], ids=new Set();
- for(const row of role.table_roles){
-   check(TABLE.test(row?.table_id??'') && [0,1,2,4].includes(row.table_perm) && !ids.has(row.table_id),
-     '角色分表权限列表不完整或重复；不修改');
-   ids.add(row.table_id);
- }
- return role;
+async function readSystemRoles(api){
+ const rows=await api.roles();
+ const roles=await Promise.all(SYSTEM_ROLES.map(async type=>{
+   const matches=rows.filter(r=>r?.role_type===type);
+   const id=matches[0]?.role_id;
+   check(matches.length===1 && typeof id==='string' && ROLE.test(id),'未能唯一核实飞书系统角色：'+type);
+   const role=await api.role(id);
+   check(role?.role_type===type && typeof role.role_name==='string' && role.role_name.trim() &&
+     obj(role.table_rule_map) && obj(role.base_rule_map) &&
+     (role.role_id==null || role.role_id===id),'飞书系统角色详情不完整：'+type);
+   return {...role,role_id:id};
+ }));
+ check(roles[0].role_id!==roles[1].role_id,'飞书系统角色标识重复；未修改');
+ return roles;
 }
 
-function readerPlan(role,table) {
- const current=role.table_roles.find(r=>r.table_id===table);
- const empty = v => v == null || typeof v==='object' && !Object.keys(v).length;
- const noFilter = v => empty(v) || Array.isArray(v?.conditions) && v.conditions.length===0;
- if(current?.table_perm===1){
-   check(current.view_perm===1 && ['rec_rule','other_rec_rule'].every(k=>noFilter(current[k])) &&
-      ['field_perm','view_rules','field_action_rules'].every(k=>empty(current[k])),
-      '项目分表已有自定义阅读范围；保留原配置，不自动修改');
+function rolePatch(role,name) {
+ const current=Object.hasOwn(role.table_rule_map,name)?role.table_rule_map[name]:undefined;
+ if(current?.perm==='read_only'){
+   const v=current.view_rule, r=current.record_rule, f=current.field_rule;
+   check(v?.allow_edit===false && v.visibility?.all_visible===true &&
+     obj(r) && (r.other_record_all_read===true || r.other_record_all_read==null) &&
+     Object.entries(r).every(([k,value])=>value==null || ['other_record_all_read','record_operations','edit_filter_rule_group','read_filter_rule_group'].includes(k)) &&
+     noItems(r.record_operations) &&
+     noItems(r.edit_filter_rule_group) && noItems(r.read_filter_rule_group) &&
+     f?.field_perm_mode==='all_read' && noItems(f.field_perms) &&
+     noItems(f.allow_edit_and_modify_option_fields) && noItems(f.allow_edit_and_download_file_fields),
+     '项目分表已有人工配置或未明确读全量；保留原配置，不自动修改');
    return null;
  }
- check(!current || current.table_perm===0,'项目分表已有更高权限；保留原配置，不自动修改');
- const next={table_id:table,table_perm:1,view_perm:1};
- const table_roles=current?role.table_roles.map(r=>r===current?next:r):[...role.table_roles,next];
- check(table_roles.length<=100,'超过飞书角色权限接口的分表上限；未修改');
- return {role_name:role.role_name,table_roles};
+ check(current===undefined || current?.perm==='no_perm' &&
+   ['view_rule','record_rule','field_rule'].every(k=>noItems(current[k])),
+   '项目分表已有更高权限或自定义限制；保留原配置，不自动修改');
+ return {role_name:role.role_name,role_type:role.role_type,table_rule_map:{[name]:readonly()}};
 }
 
-async function ensureReader(api,role,table,tableName){
- const unchanged=r=>({...r,table_roles:r.table_roles.filter(x=>x.table_id!==table).sort((a,b)=>a.table_id.localeCompare(b.table_id))});
- const fresh=await readReader(api);
- const prior=role.table_roles.find(r=>r.table_id===table);
- const latest=fresh.table_roles.find(r=>r.table_id===table);
- check(isDeepStrictEqual(unchanged(fresh),unchanged(role)) && (!prior || isDeepStrictEqual(prior,latest)),
-   '普通用户权限刚发生变化；未修改，先重跑预检');
- const patch=readerPlan(fresh,table);
- if(!patch)return;
- await api.updateRole(fresh.role_id,patch,{table,tableName});
- const after=await readReader(api);
- check(isDeepStrictEqual(unchanged(fresh),unchanged(after)) && readerPlan(after,table)===null,
-   '飞书权限回读不符；未更新索引，请管理员核对角色');
+function withoutTarget(role,name){
+ return {...role,table_rule_map:Object.fromEntries(Object.entries(role.table_rule_map).filter(([k])=>k!==name))};
+}
+async function ensureSystemRoles(api,prior,name,{newTable=false}={}){
+ const fresh=await readSystemRoles(api);
+ const same=(a,b)=>isDeepStrictEqual(withoutTarget(a,name),withoutTarget(b,name));
+ const expected=fresh.map((r,i)=>{
+   const previous=prior[i];
+   check(same(r,previous) && (newTable || isDeepStrictEqual(r.table_rule_map[name],previous.table_rule_map[name])),
+     '飞书系统角色权限刚发生变化；未修改，请重跑预检');
+   return rolePatch(r,name);
+ });
+ let latest=fresh;
+ for(const [i,patch] of expected.entries()){
+   if(!patch)continue;
+   await api.updateRole(fresh[i].role_id,patch);
+   latest=await readSystemRoles(api);
+   check(latest.every((r,j)=>same(r,fresh[j])) && rolePatch(latest[i],name)===null &&
+     latest.every((r,j)=>j===i || isDeepStrictEqual(r.table_rule_map[name],fresh[j].table_rule_map[name]) ||
+         (j<i && rolePatch(r,name)===null)),
+     '飞书系统角色权限回读不符；未更新索引，请管理员核对');
+ }
+ check(latest.every(r=>rolePatch(r,name)===null),'两种系统角色的只读配置未确认；未更新索引');
 }
 
-// Report schema shape only, never IDs, names, filter values, or raw API messages.
-const diagnosticPaths = /^(?:role_name|table_roles(?:\[\d{1,3}\])?(?:\.(?:table_id|table_perm|view_perm|view_rules|field_perm|field_action_rules|allow_add_record|allow_delete_record|(?:rec_rule|other_rec_rule)(?:\.(?:perm|other_perm|conjunction|condition_groups|display_rec_rule_version|conditions(?:\[\d{1,2}\])?(?:\.(?:field_name|field_type|operator|value))?))?))?|block_roles|base_rule)$/;
-
-export function roleDiagnostic(role) {
- const entries=role.table_roles, rules=entries.flatMap(r=>[r.rec_rule,r.other_rec_rule]).filter(Boolean);
- const conditions=rules.flatMap(r=>Array.isArray(r.conditions)?r.conditions:[]);
- return '角色权限结构：分表条目 '+entries.length+
-   '；含记录规则 '+rules.length+'；含规则 perm '+rules.filter(r=>r.perm!=null).length+
-   '；含条件 field_type '+conditions.filter(c=>c?.field_type!=null).length+
-   '；含高级条件组 '+rules.filter(r=>r.condition_groups!=null).length;
+function unwrapRoleV3(v){
+ for(let i=0;i<5;i++){
+   if(typeof v==='string'){
+     if(!v.trim())return null;
+     try{v=JSON.parse(v);}catch{throw new Stop('飞书 v3 角色响应编码无效');}
+     continue;
+   }
+   if(v && !Array.isArray(v) && typeof v==='object'){
+     if(Object.hasOwn(v,'code'))check(v.code===0,'飞书 v3 角色业务错误'+(Number.isInteger(v.code)?' / API '+v.code:''));
+     if(Object.hasOwn(v,'data')){v=v.data;continue;}
+   }
+   return v;
+ }
+ throw new Stop('飞书 v3 角色响应嵌套过深');
 }
 
 export async function reconcile(api,cfg,plan,{apply=false, log=()=>{}}={}){
@@ -190,10 +218,13 @@ export async function reconcile(api,cfg,plan,{apply=false, log=()=>{}}={}){
  if(table)check(!all.some(r=>r!==target&&url(r.fields?.[CHILD]).includes('table='+table)), '目标分表已绑定另一批次');
  const existing = table ? await readTable(api,table) : [];
  const ops=taskOps(existing,plan);
- const role=await readReader(api);
- if(!apply)log(roleDiagnostic(role));
- if(table)readerPlan(role,table);
- if(!apply) return {write:false};
+ const roles=await readSystemRoles(api);
+ if(table)for(const role of roles)rolePatch(role,plan.tableName);
+ if(!apply){
+   log(table&&roles.every(r=>rolePatch(r,plan.tableName)===null)?'编辑者和阅读者的分表只读配置均已回读。':'已核对编辑者和阅读者；正式运行时需配置项目分表只读。');
+   return {write:false};
+ }
+ const newTable=!table;
  if(!table){
    table=await api.createTable(plan.tableName,Object.entries(ROW).map(([k,t])=>field(k,t)));
    check(TABLE.test(table??'')&&table!==cfg.index,'飞书未确认新分表；请先重跑预检');
@@ -203,7 +234,9 @@ export async function reconcile(api,cfg,plan,{apply=false, log=()=>{}}={}){
  for(const [id,fields] of ops.update)await api.update(table,id,fields);
  const verified=taskOps(await readTable(api,table),plan);
  check(!verified.create.length&&!verified.update.length,'飞书任务回读与计划不符；未更新索引');
- await ensureReader(api,role,table,plan.tableName);
+ const confirmed=(await api.tables()).filter(t=>t.name===plan.tableName);
+ check(confirmed.length===1 && confirmed[0].table_id===table,'飞书目标分表名或绑定已变化；不修改角色');
+ await ensureSystemRoles(api,roles,plan.tableName,{newTable});
  for(const [k,t] of Object.entries(METADATA))if(!indexSchema.has(k))await api.createField(cfg.index,field(k,t));
  const desired={...plan.indexFields,[CHILD]:link('打开项目任务表','https://'+cfg.host+'/base/'+cfg.base+'?table='+table)};
  for(const k of Object.keys(plan.progress))if(available.includes(k))desired[k]=plan.progress[k];
@@ -240,7 +273,7 @@ export function feishu(cfg,fetcher=fetch){
    '飞书配置不完整');
  const root='https://open.feishu.cn/open-apis';
  const path='/bitable/v1/apps/'+cfg.base+'/tables';
- const rolePath='/base/v2/apps/'+cfg.base+'/roles';
+ const rolePath='/base/v3/bases/'+cfg.base+'/roles';
  let token;
  async function call(resource,label,method='GET',body){
    const res=await fetcher(root+resource,{method,headers:{
@@ -253,11 +286,8 @@ export function feishu(cfg,fetcher=fetch){
    const violations=d?.error?.permission_violations;
    const scopes=d?.code===99991672&&Array.isArray(violations)
      ? [...new Set(violations.filter(v=>v?.type==='action_scope_required'&&knownScopes.has(v.subject)).map(v=>v.subject))].sort() : [];
-   const badFields=method==='PUT'&&resource.startsWith(rolePath+'/')&&d?.code===1254001&&Array.isArray(d?.error?.field_violations)
-     ? [...new Set(d.error.field_violations.map(v=>v?.field).filter(k=>typeof k==='string'&&diagnosticPaths.test(k)))].slice(0,12) : [];
    check(res.ok&&d?.code===0,label+'失败；HTTP '+res.status+(Number.isInteger(d?.code)?' / API '+d.code:'')+
-     (scopes.length?'；飞书列出的权限选项：'+scopes.join('、'):'')+
-     (badFields.length?'；飞书指出字段：'+badFields.join('、'):''));
+     (scopes.length?'；飞书列出的权限选项：'+scopes.join('、'):''));
    return d;
  }
  async function list(resource,label,body){
@@ -281,20 +311,25 @@ export function feishu(cfg,fetcher=fetch){
      token=d.tenant_access_token;
    },
    tables:()=>list(path,'飞书列出分表'),
-   roles:()=>list(rolePath,'飞书读取自定义角色'),
-   async updateRole(id,patch,{table,tableName}={}){
-     check(ROLE.test(id??''),'飞书自定义角色标识无效');
-     const allowed=new Set(['table_id','table_perm','rec_rule','other_rec_rule','field_perm','allow_add_record','allow_delete_record','view_perm','view_rules','field_action_rules']);
-     const table_roles=patch.table_roles.map(({table_name,...entry})=>{
-       const pairs=Object.entries(entry).filter(([,v])=>v!=null);
-       check(pairs.every(([k])=>allowed.has(k)),'飞书返回了无法安全透传的权限字段；未写入');
-       if(entry.table_id===table){
-         check(typeof tableName==='string' && tableName.length>0 && tableName.length<=50,'派工分表名称无效；未写入');
-         pairs.push(['table_name',tableName]);
-       }
-       return Object.fromEntries(pairs);
-     });
-     await call(rolePath+'/'+id,'飞书更新项目分表的角色权限','PUT',{role_name:patch.role_name,table_roles});
+   async roles(){
+     const d=await call(rolePath,'飞书列出 v3 角色');
+     const data=unwrapRoleV3(d.data);
+     const items=data?.base_roles;
+     check(Array.isArray(items)&&data.total===items.length&&!data.has_more,'飞书 v3 角色列表结构不完整');
+     const roles=items.map(unwrapRoleV3);
+     check(roles.every(r=>obj(r)&&typeof r.role_id==='string'),'飞书 v3 角色条目结构不完整');
+     return roles;
+   },
+   async role(id){
+     check(typeof id==='string'&&ROLE.test(id),'飞书系统角色标识无效');
+     const d=await call(rolePath+'/'+encodeURIComponent(id),'飞书读取 v3 角色');
+     const data=unwrapRoleV3(d.data);
+     return data?.role??data?.role_config??data;
+   },
+   async updateRole(id,patch){
+     check(typeof id==='string'&&ROLE.test(id)&&SYSTEM_ROLES.includes(patch.role_type),'飞书系统角色标识无效');
+     const d=await call(rolePath+'/'+encodeURIComponent(id),'飞书更新项目分表只读权限','PUT',patch);
+     unwrapRoleV3(d.data);
    },
    fields: t=>list(path+'/'+t+'/fields','飞书读取字段'),
    rows: (t,names)=>list(path+'/'+t+'/records/search','飞书读取记录',{field_names:names,automatic_fields:false}),
@@ -324,7 +359,7 @@ export async function run(env=process.env,log=console.log){
  const api=feishu(cfg);
  await api.auth();
  await reconcile(api,cfg,p,{apply,log});
- log(apply?'项目分表、普通用户只读权限和索引已回读确认。':'项目分表、普通用户角色读取和索引预检通过；未写入。');
+ log(apply?'项目分表、编辑者与阅读者只读权限和索引已回读确认。':'项目分表、系统角色读取和索引预检通过；未写入。');
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url)

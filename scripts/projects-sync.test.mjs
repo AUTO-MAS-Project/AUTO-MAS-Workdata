@@ -22,12 +22,26 @@ function mock(){
  schemas.set(cfg.index,Object.entries({'派工名称':1,'父 Issue':1,'打开子 Issue 表':15,'同步 GitHub':7,'完成比例':1}).map(([field_name,type])=>({field_name,type})));
  rows.set(cfg.index,[{record_id:'recLegacy',fields:{'父 Issue':'#99','派工名称':'历史','同步 GitHub':true}}]);
  let count=0;
- let role={role_id:'rolPlainReader',role_name:'普通用户',table_roles:[{table_id:'tblOtherTable',table_perm:2,rec_rule:{conditions:[]}}]};
+ const roles=['editor','reader','custom_role'].map(type=>({
+   role_id:'rol_'+type,role_type:type,role_name:type,
+   base_rule_map:{copy:false,download:true},
+   table_rule_map:{'其他表':{perm:'edit',record_rule:{other_record_all_read:false}}}
+ }));
+ const ruleName=()=>live[0]?.name;
+ const setRule=(type,rule)=>roles.find(r=>r.role_type===type).table_rule_map[ruleName()]=rule;
  const api={
-   calls,live,rowsDB:rows,schemas,
+   calls,live,rowsDB:rows,schemas,roleDB:roles,setRule,
    async tables(){return live;},
-   async roles(){return [structuredClone(role)];},
-   async updateRole(id,patch){assert.equal(id,role.role_id);calls.push('acl');role={...role,...structuredClone(patch)};},
+   async roles(){return roles.map(({role_id,role_type})=>({role_id,role_type}));},
+   async role(id){return structuredClone(roles.find(r=>r.role_id===id));},
+   async updateRole(id,patch){
+     const role=roles.find(r=>r.role_id===id);
+     assert.equal(patch.role_type,role.role_type);
+     assert.equal(patch.role_name,role.role_name);
+     assert.deepEqual(Object.keys(patch.table_rule_map),[ruleName()]);
+     calls.push('acl:'+role.role_type);
+     Object.assign(role.table_rule_map,structuredClone(patch.table_rule_map));
+   },
    async fields(t){return schemas.get(t);},
    async rows(t,keys){return rows.get(t).map(r=>({...r,fields:Object.fromEntries(keys.map(k=>[k,r.fields[k]]))}));},
    async createField(t,f){calls.push('field');schemas.get(t).push(f);},
@@ -65,7 +79,7 @@ test('预检不写；先写分表后公开索引；回读通过、重跑不重�
  await reconcile(api,cfg,p);
  assert.deepEqual(api.calls,[]);
  await reconcile(api,cfg,p,{apply:true});
- assert.deepEqual(api.calls,['table','task:add','task:add','acl','field','field','index:add']);
+ assert.deepEqual(api.calls,['table','task:add','task:add','acl:editor','acl:reader','field','field','index:add']);
  const after=api.calls.length;
  await reconcile(api,cfg,p,{apply:true});
  assert.equal(api.calls.length,after);
@@ -125,110 +139,96 @@ test('权限失败只显示飞书接口所需的白名单 scope，不泄漏原�
  await assert.rejects(api.tables(), e=>e.message.includes('base:table:read')&&!/sensitive|not-a-permission/.test(e.message));
 });
 
-test('角色失败不发布索引，已写入分表支持重跑补授权',async()=>{
+test('阅读者写入失败时不发布索引，重跑只补阅读者',async()=>{
  const api=mock(), p=projectPlan(fixture(),native), orig=api.updateRole;
- api.updateRole=async()=>{throw Error('role permission absent');};
- await assert.rejects(reconcile(api,cfg,p,{apply:true}),/permission absent/);
+ api.updateRole=async(id,patch)=>{if(id==='rol_reader')throw Error('rejected');return orig(id,patch);};
+ await assert.rejects(reconcile(api,cfg,p,{apply:true}),/rejected/);
  assert.equal(api.rowsDB.get(cfg.index).length,1);
  assert.equal(api.rowsDB.get('tblDemoTasks').length,2);
  api.updateRole=orig;
  await reconcile(api,cfg,p,{apply:true});
  assert.equal(api.live.length,1);
- const [role]=await api.roles();
- assert.deepEqual(role.table_roles[0],{table_id:'tblOtherTable',table_perm:2,rec_rule:{conditions:[]}});
- assert.equal(role.table_roles[1].table_perm,1);
- assert.equal(role.table_roles[1].view_perm,1);
+ assert.deepEqual(api.calls.filter(c=>c.startsWith('acl')),['acl:editor','acl:reader']);
+ for(const role of api.roleDB){
+   assert.deepEqual(role.base_rule_map,{copy:false,download:true});
+   assert.deepEqual(role.table_rule_map['其他表'],{perm:'edit',record_rule:{other_record_all_read:false}});
+   assert.equal(role.table_rule_map[p.tableName]?.perm,role.role_type==='custom_role'?undefined:'read_only');
+ }
 });
-test('普通用户角色无法辨认时不写任何东西',async()=>{
- const api=mock(),p=projectPlan(fixture(),native);
- api.roles=async()=>[];
- await assert.rejects(reconcile(api,cfg,p,{apply:true}),/未能唯一核实/);
- assert.deepEqual(api.calls,[]);
+test('缺少内置角色或有重复时建表前停住',async()=>{
+ for(const bad of ['missing','duplicate']){
+   const api=mock(),p=projectPlan(fixture(),native), orig=api.roles;
+   api.roles=async()=>{const r=await orig();return bad==='missing'?r.slice(1):[...r,r[0]];};
+   await assert.rejects(reconcile(api,cfg,p,{apply:true}),/未能唯一核实/);
+   assert.deepEqual(api.calls,[]);
+ }
 });
-test('对已有人工限制的项目分表不扩大权限',async()=>{
- const api=mock(),p=projectPlan(fixture(),native);
- await reconcile(api,cfg,p,{apply:true});
- const [role]=await api.roles();
- role.table_roles[1].field_perm={'子任务':1};
- api.roles=async()=>[role];
- const after=api.calls.length;
- await assert.rejects(reconcile(api,cfg,p,{apply:true}),/自定义阅读范围/);
- assert.equal(api.calls.length,after);
+test('不扩大已有的记录限制或降级已有编辑权限',async()=>{
+ for(const kind of ['read_only','edit']){
+   const api=mock(),p=projectPlan(fixture(),native);
+   await reconcile(api,cfg,p,{apply:true});
+   api.setRule('editor',{perm:kind,record_rule:{other_record_all_read:false}});
+   const after=api.calls.length;
+   await assert.rejects(reconcile(api,cfg,p,{apply:true}),/不自动修改/);
+   assert.equal(api.calls.length,after);
+ }
 });
-test('拒绝同步期间角色权限变化，且不覆盖其他表',async()=>{
- const api=mock(),p=projectPlan(fixture(),native), orig=api.roles;
+test('角色预检后有人改了其他表，不写权限和索引',async()=>{
+ const api=mock(),p=projectPlan(fixture(),native),orig=api.roles;
  let reads=0;
- api.roles=async()=>{const roles=await orig(); if(++reads===2)roles[0].table_roles[0].table_perm=4;return roles;};
+ api.roles=async()=>{if(++reads===2)api.roleDB[0].table_rule_map['其他表'].perm='no_perm';return orig();};
  await assert.rejects(reconcile(api,cfg,p,{apply:true}),/刚发生变化/);
- assert.equal(api.calls.includes('acl'),false);
+ assert.equal(api.calls.some(c=>c.startsWith('acl')),false);
  assert.equal(api.rowsDB.get(cfg.index).length,1);
 });
-test('权限写入后如果其他表规则意外丢失，不发布项目索引',async()=>{
- const api=mock(),p=projectPlan(fixture(),native), orig=api.updateRole;
- api.updateRole=(id,patch)=>orig(id,{...patch,table_roles:patch.table_roles.slice(1)});
+test('回读发现其他表规则丢失立即停止，不写第二角色和索引',async()=>{
+ const api=mock(),p=projectPlan(fixture(),native),orig=api.updateRole;
+ api.updateRole=async(id,patch)=>{await orig(id,patch);delete api.roleDB[0].table_rule_map['其他表'];};
  await assert.rejects(reconcile(api,cfg,p,{apply:true}),/权限回读不符/);
+ assert.equal(api.calls.includes('acl:reader'),false);
  assert.equal(api.rowsDB.get(cfg.index).length,1);
 });
-test('建表后飞书自动列入默认无权限条目时，仍能配置只读',async()=>{
- const api=mock(),p=projectPlan(fixture(),native), orig=api.roles;
- api.roles=async()=>{const roles=await orig(); if(api.live.length&&!roles[0].table_roles.some(r=>r.table_id==='tblDemoTasks'))roles[0].table_roles.push({table_id:'tblDemoTasks',table_perm:0});return roles;};
+test('飞书新表默认无权限时只授予两种系统角色只读',async()=>{
+ const api=mock(),p=projectPlan(fixture(),native), orig=api.role;
+ api.role=async id=>{const r=await orig(id);if(api.live.length&&!r.table_rule_map[p.tableName])r.table_rule_map[p.tableName]={perm:'no_perm'};return r;};
  await reconcile(api,cfg,p,{apply:true});
- assert.equal(api.calls.includes('acl'),true);
- assert.equal(api.rowsDB.get(cfg.index).length,2);
+ assert.deepEqual(api.calls.filter(c=>c.startsWith('acl')),['acl:editor','acl:reader']);
 });
-test('写角色不回送表名或 null，保留有效的旧表限制',async()=>{
- const hit=[];
- const api=feishu({...cfg,appId:'cli_demo',appSecret:'synthetic'},async (url,req)=>{
-   hit.push([url,req]);
-   return new Response(JSON.stringify(hit.length===1?{code:0,tenant_access_token:'mock'}:{code:0}));
+test('飞书 v3 仅写目标表增量，内层失败不误判成功且不泄露原文',async()=>{
+ const hits=[];
+ const api=feishu({...cfg,appId:'cli_demo',appSecret:'synthetic'},async(url,req)=>{
+   hits.push([url,req]);
+   return new Response(JSON.stringify(hits.length===1?{code:0,tenant_access_token:'mock'}:
+     {code:0,data:JSON.stringify({code:123,text:'secret-value'})}));
  });
  await api.auth();
- await api.updateRole('rolPlainReader',{role_name:'普通用户',table_roles:[
-   {table_id:'tblOtherTable',table_name:'已有表',table_perm:2,rec_rule:null,field_perm:{现有字段:1},allow_add_record:false},
-   {table_id:'tblDemoTasks',table_perm:1,view_perm:1},
- ]});
- assert.equal(hit[1][1].method,'PUT');
- assert.match(hit[1][0],/\/base\/v2\/apps\/MockBaseToken123\/roles\/rolPlainReader$/);
- assert.deepEqual(JSON.parse(hit[1][1].body).table_roles,[
-   {table_id:'tblOtherTable',table_perm:2,field_perm:{现有字段:1},allow_add_record:false},
-   {table_id:'tblDemoTasks',table_perm:1,view_perm:1},
- ]);
+ const body={role_name:'编辑者',role_type:'editor',table_rule_map:{'项目表':{perm:'read_only'}}};
+ await assert.rejects(api.updateRole('rol_editor',body),e=>e.message.includes('123')&&!e.message.includes('secret-value'));
+ assert.match(hits[1][0],/\/open-apis\/base\/v3\/bases\/MockBaseToken123\/roles\/rol_editor$/);
+ assert.equal(hits[1][1].method,'PUT');
+ assert.deepEqual(JSON.parse(hits[1][1].body),body);
 });
-test('只读诊断只打印结构计数，不打印角色或筛选值',async()=>{
- const api=mock(),p=projectPlan(fixture(),native), msg=[];
- const [role]=await api.roles();
- role.table_roles[0].rec_rule={perm:2,conditions:[{field_type:3,value:['secret-example']}]};
- api.roles=async()=>[role];
- await reconcile(api,cfg,p,{log:x=>msg.push(x)});
- assert.match(msg.join(''),/含规则 perm 1；含条件 field_type 1/);
- assert.doesNotMatch(msg.join(''),/secret-example|tblOtherTable|rolPlainReader/);
- assert.deepEqual(api.calls,[]);
-});
-test('角色请求体被拒时仅显示可识别的结构路径，不打印消息和自定义字段',async()=>{
- let hit=0;
- const api=feishu({...cfg,appId:'cli_demo',appSecret:'synthetic'},async ()=>++hit===1
-  ? new Response(JSON.stringify({code:0,tenant_access_token:'mock'}))
-  : new Response(JSON.stringify({code:1254001,error:{field_violations:[
-      {field:'table_roles[0].rec_rule.conditions[1].field_type',description:'secret-value'},
-      {field:'table_roles[0].field_perm.privateName'},
-    ]}})));
- await api.auth();
- await assert.rejects(api.updateRole('rolPlainReader',{role_name:'普通用户',table_roles:[]}),
-   e=>e.message.includes('conditions[1].field_type')&&!/privateName|secret-value/.test(e.message));
-});
-test('试填目标表名时只在目标条目加 table_name，不改其他权限字段',async()=>{
- const hit=[];
- const api=feishu({...cfg,appId:'cli_demo',appSecret:'synthetic'},async (url,req)=>{
-   hit.push(req);
-   return new Response(JSON.stringify(hit.length===1?{code:0,tenant_access_token:'mock'}:{code:0}));
+test('能读取飞书 v3 双层包装的角色列表，且不执行写操作',async()=>{
+ const rows=[{role_id:'rol_editor',role_type:'editor'},{role_id:'rol_reader',role_type:'reader'}];
+ const hits=[];
+ const api=feishu({...cfg,appId:'cli_demo',appSecret:'synthetic'},async(url,req)=>{
+   hits.push([url,req]);
+   return new Response(JSON.stringify(hits.length===1?{code:0,tenant_access_token:'mock'}:
+     {code:0,data:{data:JSON.stringify({base_roles:rows.map(r=>JSON.stringify(r)),total:2})}}));
  });
  await api.auth();
- await api.updateRole('rolPlainReader',{role_name:'普通用户',table_roles:[
-   {table_id:'tblOtherTable',table_name:'已有表',table_perm:2,view_perm:1},
-   {table_id:'tblDemoTasks',table_perm:1,view_perm:1},
- ]},{table:'tblDemoTasks',tableName:'GH Project test'});
- assert.deepEqual(JSON.parse(hit[1].body).table_roles,[
-   {table_id:'tblOtherTable',table_perm:2,view_perm:1},
-   {table_id:'tblDemoTasks',table_perm:1,view_perm:1,table_name:'GH Project test'},
- ]);
+ assert.deepEqual(await api.roles(),rows);
+ assert.equal(hits[1][1].method,'GET');
+});
+test('飞书界面配置已有两个只读角色，省略全读标记且无筛选时不写权限',async()=>{
+ const api=mock(),p=projectPlan(fixture(),native);
+ await reconcile(api,cfg,p,{apply:true});
+ for(const type of ['reader','editor']){
+   const rule=api.roleDB.find(r=>r.role_type===type).table_rule_map[p.tableName];
+   delete rule.record_rule.other_record_all_read;
+ }
+ const before=api.calls.length;
+ await reconcile(api,cfg,p);
+ await reconcile(api,cfg,p,{apply:true});
+ assert.equal(api.calls.length,before);
 });
