@@ -27,7 +27,10 @@ async function trackedIssue(number,fetcher){
  const res=await fetcher(API+'/repos/AUTO-MAS-Project/AUTO-MAS/issues/'+number+'/parent',
    {headers,redirect:'error',signal:AbortSignal.timeout(3500)});
  if(res.status===404)return false;
- if(!res.ok)throw new Error('Parent lookup failed');
+ if(!res.ok){
+   console.warn('workdata_parent_http',res.status);
+   throw new Error('Parent lookup failed');
+ }
  const parent=await res.json();
  return parent?.number===PARENT&&eqName(parent.html_url,issueUrl(PARENT));
 }
@@ -106,12 +109,22 @@ export async function receive(request,env,fetcher=fetch){
         !eqName(p.html_url,'https://github.com/'+SOURCE+'/pull/'+p.number))return status(204);
    }else return status(204);
    if(typeof env.GITHUB_DISPATCH_TOKEN!=='string'||!env.GITHUB_DISPATCH_TOKEN.trim())return status(503);
-   const dispatch=await fetcher(API+TARGET,{
+   let dispatch;
+   try{
+     dispatch=await fetcher(API+TARGET,{
      method:'POST',headers:{...headers,'Authorization':'Bearer '+env.GITHUB_DISPATCH_TOKEN,'Content-Type':'application/json'},
      body:JSON.stringify({event_type:'workdata_project_changed',client_payload:{project_number:6}}),
      redirect:'error',signal:AbortSignal.timeout(3500)
-   });
-   return status(dispatch.status===204?202:502);
+     });
+   }catch(error){
+     console.warn('workdata_dispatch_transport', ['AbortError','TimeoutError'].includes(error?.name)?'timeout':'failed');
+     return status(502);
+   }
+   if(dispatch.status!==204){
+     console.warn('workdata_dispatch_http',dispatch.status);
+     return status(502);
+   }
+   return status(202);
  }catch{return status(502);}
 }
 export default {fetch(request,env){return receive(request,env);}};
