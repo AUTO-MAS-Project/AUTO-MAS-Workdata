@@ -9,6 +9,7 @@ const PROJECT_URL = 'https://github.com/orgs/AUTO-MAS-Project/projects/';
 const TABLE = /^tbl[A-Za-z0-9]{5,}$/;
 const RECORD = /^rec[A-Za-z0-9]{3,}$/;
 const K = 'GitHub Project ID', LINK = 'GitHub Project', PARENT = '父 Issue';
+const CHECKPOINT = 'Workdata 同步指纹';
 const CHILD = '打开子 Issue 表', TITLE = '派工名称', SW = '同步 GitHub';
 const TASK = '子任务', ISSUE = 'GitHub Issue（示例）', PR = 'GitHub PR（示例）';
 const OWNER = '负责人', STATUS = '状态', DEP = '前置任务';
@@ -199,7 +200,33 @@ function unwrapRoleV3(v){
  throw new Stop('飞书 v3 角色响应嵌套过深');
 }
 
-export async function reconcile(api,cfg,plan,{apply=false, log=()=>{}}={}){
+export function planFingerprint(plan){
+ // Hash the intended Feishu data, not GitHub timestamps or webhook payloads.
+ const tasks=[...plan.expected].sort(([a],[b])=>a<b?-1:a>b?1:0);
+ return createHash('sha256').update(JSON.stringify([1,plan.tableName,plan.indexFields,plan.progress,tasks])).digest('hex');
+}
+const checkpointForTable=(checkpoint,table)=>createHash('sha256').update(checkpoint+':'+table).digest('hex');
+const MAX_CHECKPOINT_AGE_MS=26*60*60*1000;
+export async function matchedCheckpoint(api,cfg,plan,checkpoint){
+ // The field need not exist yet. Any uncertainty falls back to full readback.
+ const rows=await api.rows(cfg.index,[K,PARENT,CHILD,SW,CHECKPOINT]).catch(()=>null);
+ if(!rows)return false;
+ const matches=rows.filter(r=>str(r.fields?.[K])===plan.indexFields[K]||
+   str(r.fields?.[PARENT])===plan.indexFields[PARENT]);
+ if(matches.length!==1)return false;
+ const r=matches[0];
+ if(!RECORD.test(r.record_id??'') || str(r.fields[K])!==plan.indexFields[K] ||
+   str(r.fields[PARENT])!==plan.indexFields[PARENT] || r.fields[SW]===true)return false;
+ let table;
+ try{table=binding(url(r.fields[CHILD]),cfg);}catch{return false;}
+ if(!table)return false;
+ const [fingerprint,stamp,extra]=str(r.fields[CHECKPOINT]).split(':');
+ const age=Date.now()-Number(stamp);
+ return extra===undefined && /^\d{13}$/.test(stamp??'') && age>=0 && age<MAX_CHECKPOINT_AGE_MS &&
+   fingerprint===checkpointForTable(checkpoint,table);
+}
+
+export async function reconcile(api,cfg,plan,{apply=false,log=()=>{},checkpoint=null}={}){
  const indexSchema=schema(await api.fields(cfg.index),INDEX);
  const optional=Object.entries(METADATA).filter(([k,t])=>{
    check(!indexSchema.has(k)||indexSchema.get(k).type===t,'飞书项目索引字段类型不符');
@@ -229,6 +256,21 @@ export async function reconcile(api,cfg,plan,{apply=false, log=()=>{}}={}){
    log(table&&roles.every(r=>rolePatch(r,plan.tableName)===null)?'编辑者和阅读者的分表只读配置均已回读。':'已核对编辑者和阅读者；正式运行时需配置项目分表只读。');
    return {write:false};
  }
+ // Invalidate before any target write, including a scheduled repair. Without
+ // this, a failed partial A→B followed by B→A could skip the repair.
+ if(checkpoint){
+   if(!indexSchema.has(CHECKPOINT))await api.createField(cfg.index,field(CHECKPOINT,1));
+   else if(indexSchema.get(CHECKPOINT).type!==1)throw new Stop('飞书同步指纹字段类型不符，未写入');
+   if(target){
+     const prior=(await api.rows(cfg.index,[CHECKPOINT])).find(r=>r.record_id===target.record_id);
+     check(prior,'写入前找不到同步索引；未修改分表');
+     if(str(prior.fields?.[CHECKPOINT])){
+       await api.update(cfg.index,target.record_id,{[CHECKPOINT]:null});
+       const cleared=(await api.rows(cfg.index,[CHECKPOINT])).find(r=>r.record_id===target.record_id);
+       check(cleared&&!str(cleared.fields?.[CHECKPOINT]),'飞书未确认清除旧指纹；未修改分表');
+     }
+   }
+ }
  const newTable=!table;
  if(!table){
    table=await api.createTable(plan.tableName,Object.entries({...ROW,...STATE_COLUMNS}).map(([k,t])=>field(k,t)));
@@ -248,6 +290,7 @@ export async function reconcile(api,cfg,plan,{apply=false, log=()=>{}}={}){
  for(const [k,t] of Object.entries(METADATA))if(!indexSchema.has(k))await api.createField(cfg.index,field(k,t));
  const desired={...plan.indexFields,[CHILD]:link('打开项目任务表','https://'+cfg.host+'/base/'+cfg.base+'?table='+table)};
  for(const k of Object.keys(plan.progress))if(available.includes(k))desired[k]=plan.progress[k];
+ if(checkpoint)desired[CHECKPOINT]=checkpointForTable(checkpoint,table)+':'+Date.now();
  const patch=target?changed(target.fields,desired):desired;
  if(Object.keys(patch).length){
    if(target)await api.update(cfg.index,target.record_id,patch);
@@ -378,7 +421,12 @@ export async function run(env=process.env,log=console.log){
  const p=projectPlan(s,nativeChildren,{apply,approvedPrivate});
  const api=feishu(cfg);
  await api.auth();
- await reconcile(api,cfg,p,{apply,log});
+ const checkpoint=apply?planFingerprint(p):null;
+ if(automatic && env.PROJECTS_SKIP_UNCHANGED==='true' && checkpoint && await matchedCheckpoint(api,cfg,p,checkpoint)){
+   log('GitHub 同步字段未变化：已核对上次成功的索引指纹，跳过分表和权限读写。');
+   return;
+ }
+ await reconcile(api,cfg,p,{apply,log,checkpoint});
  log(apply?'项目分表、编辑者与阅读者只读权限和索引已回读确认。':'项目分表、系统角色读取和索引预检通过；未写入。');
 }
 
