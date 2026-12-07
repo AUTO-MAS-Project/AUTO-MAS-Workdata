@@ -49,7 +49,7 @@ export function projectPlan(source, nativeChildren, {apply=false, approvedPrivat
  check(project?.url===PROJECT_URL+project.number && project.closed===false &&
    typeof project.id==='string' && project.id && typeof project.title==='string' && project.title.trim() &&
    typeof project.public==='boolean','项目元数据不完整');
- check(!apply || project.public || approvedPrivate,'私有项目未确认飞书观看范围，未写入');
+ check(!apply || project.public || approvedPrivate,'私有项目未确认可同步给飞书目标读者，未写入');
  check(summaryIssues.length===1 && issueOK(summaryIssues[0]),'现有结构图需要一个可验证的公开父 Issue');
  const parent=summaryIssues[0], parentText='#'+parent.number;
  check(tasks.length>0 && tasks.every(i=>issueOK(i)&&i.parent?.id===parent.id&&typeof i.title==='string'&&i.title.trim()),
@@ -183,7 +183,12 @@ export function feishu(cfg,fetcher=fetch){
      redirect:'error',signal:AbortSignal.timeout(15000)}).catch(()=>null);
    check(res,label+'请求失败或超时');
    const d=await res.json().catch(()=>null);
-   check(res.ok&&d?.code===0,label+'失败；HTTP '+res.status+(Number.isInteger(d?.code)?' / API '+d.code:''));
+   const knownScopes=new Set(['base:table:read','base:table:create','base:field:read','base:field:create','base:record:retrieve','base:record:create','base:record:update','base:record:read','bitable:app','bitable:app:readonly']);
+   const violations=d?.error?.permission_violations;
+   const scopes=d?.code===99991672&&Array.isArray(violations)
+     ? [...new Set(violations.filter(v=>v?.type==='action_scope_required'&&knownScopes.has(v.subject)).map(v=>v.subject))].sort() : [];
+   check(res.ok&&d?.code===0,label+'失败；HTTP '+res.status+(Number.isInteger(d?.code)?' / API '+d.code:'')+
+     (scopes.length?'；飞书列出的权限选项：'+scopes.join('、'):''));
    return d;
  }
  async function list(resource,label,body){

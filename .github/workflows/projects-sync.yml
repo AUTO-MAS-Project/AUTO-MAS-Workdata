@@ -15,7 +15,7 @@ on:
         type: boolean
         default: false
       private_audience_confirmed:
-        description: 已核实飞书读者均获该 GitHub Project 授权
+        description: 已获授权把该项目的同步字段写给目标飞书派工台的现有读者
         type: boolean
         default: false
 permissions:

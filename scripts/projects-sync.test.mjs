@@ -37,7 +37,7 @@ function mock(){
 }
 
 test('私有项目未确认读者即拒绝写入；预览仍可用',()=>{
- assert.throws(()=>projectPlan(fixture(),native,{apply:true}),/观看范围/);
+ assert.throws(()=>projectPlan(fixture(),native,{apply:true}),/飞书目标读者/);
  assert.equal(projectPlan(fixture(),native).expected.size,2);
 });
 test('缺卡时停止，包括没有悬挂依赖的尾部任务',()=>{
@@ -108,4 +108,16 @@ test('飞书 API 使用目标路径、固定认证域及绑定鉴权',async()=>{
  assert.match(hit[2][0],/^https:\/\/open\.feishu\.cn\/open-apis\/bitable\/v1\/apps\/MockBaseToken123\/tables$/);
  assert.equal(hit[2][1].headers.Authorization,'Bearer mock');
  assert.equal(JSON.parse(hit[2][1].body).table.fields[0].field_name,'文本');
+});
+
+test('权限失败只显示飞书接口所需的白名单 scope，不泄漏原始响应',async()=>{
+ let calls=0;
+ const api=feishu({...cfg,appId:'cli_demo',appSecret:'synthetic'},async ()=>++calls===1
+  ? new Response(JSON.stringify({code:0,tenant_access_token:'mock'}))
+  : new Response(JSON.stringify({code:99991672,msg:'sensitive',error:{permission_violations:[
+      {type:'action_scope_required',subject:'base:table:read'},
+      {type:'action_scope_required',subject:'not-a-permission-no-log'},
+    ]}}),{status:400}));
+ await api.auth();
+ await assert.rejects(api.tables(), e=>e.message.includes('base:table:read')&&!/sensitive|not-a-permission/.test(e.message));
 });
