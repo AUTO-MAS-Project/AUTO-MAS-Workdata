@@ -176,3 +176,21 @@ test('建表后飞书自动列入默认无权限条目时，仍能配置只读',
  assert.equal(api.calls.includes('acl'),true);
  assert.equal(api.rowsDB.get(cfg.index).length,2);
 });
+test('写角色不回送表名或 null，保留有效的旧表限制',async()=>{
+ const hit=[];
+ const api=feishu({...cfg,appId:'cli_demo',appSecret:'synthetic'},async (url,req)=>{
+   hit.push([url,req]);
+   return new Response(JSON.stringify(hit.length===1?{code:0,tenant_access_token:'mock'}:{code:0}));
+ });
+ await api.auth();
+ await api.updateRole('rolPlainReader',{role_name:'普通用户',table_roles:[
+   {table_id:'tblOtherTable',table_name:'已有表',table_perm:2,rec_rule:null,field_perm:{现有字段:1},allow_add_record:false},
+   {table_id:'tblDemoTasks',table_perm:1,view_perm:1},
+ ]});
+ assert.equal(hit[1][1].method,'PUT');
+ assert.match(hit[1][0],/\/base\/v2\/apps\/MockBaseToken123\/roles\/rolPlainReader$/);
+ assert.deepEqual(JSON.parse(hit[1][1].body).table_roles,[
+   {table_id:'tblOtherTable',table_perm:2,field_perm:{现有字段:1},allow_add_record:false},
+   {table_id:'tblDemoTasks',table_perm:1,view_perm:1},
+ ]);
+});
