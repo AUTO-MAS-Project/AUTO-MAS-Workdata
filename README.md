@@ -13,6 +13,10 @@ GitHub Projects → 飞书项目分表。主仓不需要增加工作流。独立
 - 认领使用 Issue 的真实负责人，前置使用 GitHub 原生阻塞关系，仅批次内画线；只接受 GitHub 已确认且所在仓库公开的关联 PR。一个 PR 时结构图可直接跳转，多个在任务明细列出。仅 completed 算完成，取消或关闭原因不详不算完成。
 - 自动写入仅限已授权的 Project #6、父 Issue #2435 和现有飞书派工台；不自动发现或发布其他私有 Projects。公开 Actions 日志不输出任务、项目私有元数据或表记录。若写入中断，重新只读预检后可继续；不会自动删除孤立表、任务或历史记录。
 
+### 讨论 / RFC
+
+同一 Project 内无原生父 Issue、带精确 `RFC` 标签的主仓公开 Issue，同步到该项目自己的「讨论 RFC」分表。项目索引提供「打开讨论 / RFC」链接；正式任务、结构图、前置、任务总数和完成率不变。正式子 Issue 即使也有 RFC 标签，仍按正式任务处理；其他无归属 Issue 仍拒绝同步。移出范围时清空原讨论的标题详情、链接、负责人和状态（仅留编号和「已移出」），不删除飞书记录。RFC 表沿用现有编辑者与阅读者只读规则，不修改分享设置。RFC 本身的 Issue 变化至少由定时对账捕获；不为非子任务扩宽现有 webhook 的 Issue 事件过滤。
+
 ### 项目分表的系统角色只读权限
 
 新 Project 同步从目标 Base 高级权限中识别两个内置角色：编辑者（`editor`）和阅读者（`reader`）。不需要创建“普通用户”或分配新成员。应用使用飞书 [官方 CLI 同款 v3 角色接口](https://github.com/larksuite/cli/blob/main/skills/lark-base/references/lark-base-role-config.md)，须具备应用身份的 `base:role:read`、`base:role:update` 以及目标 Base 的管理权限。
