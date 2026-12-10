@@ -11,11 +11,13 @@ const TARGET=`query($org:String!,$number:Int!){organization(login:$org){login pr
 const CARDS=`query($id:ID!,$after:String){node(id:$id){... on ProjectV2{id items(first:40,after:$after){nodes{id type isArchived boardStatus:fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id} ... on PullRequest{${PR}} ... on DraftIssue{id}}} ${PAGE}}}}}`;
 const ISSUE=`query($id:ID!){node(id:$id){... on Issue{id number url title state stateReason ${REPO} parent{id}
 assignees(first:20){nodes{login} ${PAGE}}
+labels(first:20){nodes{name} ${PAGE}}
 blockedBy(first:20){nodes{id url ${REPO}} ${PAGE}}
 closedByPullRequestsReferences(first:20,includeClosedPrs:true){nodes{${PR}} ${PAGE}}
 }}}`;
 const DETAILS={
  assignees:'login',
+ labels:'name',
  blockedBy:'id url '+REPO,
  closedByPullRequestsReferences:PR,
 };
@@ -53,13 +55,15 @@ export function completion(issue){
  if(['NOT_PLANNED','DUPLICATE'].includes(issue.stateReason))return 'cancelled';
  return 'closed-unknown';
 }
+export const hasRfcLabel = issue => issue.labels?.some(label => label?.name === 'RFC') === true;
 export function planGraph(issues){
  const byId=new Map(unique(issues,x=>x.id).map(x=>[x.id,x]));
  const parents=new Set(issues.map(x=>x.parent?.id).filter(x=>byId.has(x)));
  const tasks=issues.filter(x=>!parents.has(x.id));
- const taskIds=new Set(tasks.map(x=>x.id)), visiting=new Set(), visited=new Set();
+ const graphTasks=tasks.filter(x=>x.parent || !hasRfcLabel(x));
+ const taskIds=new Set(graphTasks.map(x=>x.id)), visiting=new Set(), visited=new Set();
  const edges=[], external=[];
- for(const x of tasks)for(const y of x.blockedBy){
+ for(const x of graphTasks)for(const y of x.blockedBy){
    (taskIds.has(y.id)?edges:external).push([y.id,x.id]);
  }
  function visit(id){
@@ -126,7 +130,7 @@ export async function snapshot(query,{expectedProject}={}){
          const d=await query(`query($id:ID!,$after:String){node(id:$id){... on Issue{id ${field}(first:40,after:$after${args}){nodes{${selection}} ${PAGE}}}}}`,{id,after});
          check(d.node?.id===id,'GitHub Issue 分页标识不一致');
          return d.node[field];
-       },x[field]),v=>field==='assignees'?v.login:v.id);
+       },x[field]),v=>field==='assignees'?v.login:field==='labels'?v.name:v.id);
      }
      issues.push({...x,...values,boardStatus:card.boardStatus?.name??null,completion:completion(x)});
    }

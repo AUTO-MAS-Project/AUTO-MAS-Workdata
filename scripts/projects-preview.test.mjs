@@ -8,7 +8,7 @@ const pr={id:'PR',url:'https://github.com/AUTO-MAS-Project/AUTO-MAS/pull/42',sta
 const project={id:'P6',number:6,title:'test',public:false,closed:false};
 const card=x=>({id:'c'+x,type:'ISSUE',isArchived:false,content:{__typename:'Issue',id:x}});
 const issue=(id,{parent=null,deps=[],state='OPEN',stateReason=null}={})=>({
- id,repository:repo,parent,state,stateReason,assignees:page([]),
+ id,repository:repo,parent,state,stateReason,assignees:page([]),labels:page([]),
  blockedBy:page(deps.map(id=>({id,repository:repo}))),
  closedByPullRequestsReferences:page([])
 });
@@ -100,4 +100,18 @@ test('targeted preview rejects missing, closed or invalid targets before reading
  for(const expectedProject of ['0','6x','2147483648']){
   await assert.rejects(snapshot(()=>assert.fail('invalid input reached GitHub'),{expectedProject}),/正整数/);
  }
+});
+
+test('RFC 标签分页可核对，讨论不进入任务依赖环',async()=>{
+ const P=issue('P'), A=issue('A',{parent:{id:'P'},deps:['R']}), R=issue('R',{deps:['A']});
+ R.labels=page([],'nextLabels');
+ const out=await snapshot((q,v)=>{
+  if(q.includes('organization('))return {organization:{login:'AUTO-MAS-Project',projectV2:project}};
+  if(q.includes('items('))return {node:{id:'P6',items:page(['P','A','R'].map(card))}};
+  if(v.after)return {node:{id:'R',labels:page([{name:'RFC'}])}};
+  return {node:{P,A,R}[v.id]};
+ },{expectedProject:'6'});
+ assert.deepEqual(out[0].tasks.find(x=>x.id==='R').labels,[{name:'RFC'}]);
+ assert.deepEqual(out[0].edges,[]);
+ assert.deepEqual(out[0].external,[['R','A']]);
 });

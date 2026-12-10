@@ -38,14 +38,15 @@ function mock(){
      const role=roles.find(r=>r.role_id===id);
      assert.equal(patch.role_type,role.role_type);
      assert.equal(patch.role_name,role.role_name);
-     assert.deepEqual(Object.keys(patch.table_rule_map),[ruleName()]);
+     assert.equal(Object.keys(patch.table_rule_map).length,1);
+     assert.ok(live.some(t=>Object.hasOwn(patch.table_rule_map,t.name)));
      calls.push('acl:'+role.role_type);
      Object.assign(role.table_rule_map,structuredClone(patch.table_rule_map));
    },
    async fields(t){return schemas.get(t);},
    async rows(t,keys){return rows.get(t).map(r=>({...r,fields:Object.fromEntries(keys.map(k=>[k,r.fields[k]]))}));},
    async createField(t,f){calls.push('field');schemas.get(t).push(f);},
-   async createTable(name,fields){calls.push('table');const id='tblDemoTasks';live.push({name,table_id:id});
+   async createTable(name,fields){calls.push('table');const id=name.endsWith('讨论 RFC')?'tblDemoDiscussions':'tblDemoTasks';live.push({name,table_id:id});
     schemas.set(id,fields);rows.set(id,[]);return id;},
    async create(t,f){calls.push(t===cfg.index?'index:add':'task:add');rows.get(t).push({record_id:'recMock'+(++count),fields:{...f}});},
    async update(t,id,f){calls.push(t===cfg.index?'index:update':'task:update');Object.assign(rows.get(t).find(r=>r.record_id===id).fields,f);},
@@ -287,4 +288,72 @@ test('部分写入失败会让旧指纹失效，即使源数据改回原样也�
  api.update=update;
  await reconcile(api,cfg,p,{apply:true,checkpoint:old});
  assert.equal(await matchedCheckpoint(api,cfg,p,old),true);
+});
+
+const rfc=issue(2534,'open',{parent:null,labels:[{name:'RFC'}],
+ title:'工具插件契约讨论',boardStatus:'Todo',assignees:[{login:'Tester'}]});
+const withRfc=(discussion=rfc)=>({...fixture(),tasks:[a,b,discussion]});
+test('非子 Issue 的明确 RFC 不计进度，正式子任务优先、其他额外卡继续拒绝',()=>{
+ const p=projectPlan(withRfc(),native);
+ assert.deepEqual(p.progress,projectPlan(fixture(),native).progress);
+ assert.equal(p.expected.size,2);
+ assert.equal(p.discussions.get('#2534')['负责人'],'@tester');
+ const child={...rfc,parent};
+ const promoted=projectPlan(withRfc(child),[...native,{node_id:rfc.id,number:rfc.number,html_url:rfc.url}]);
+ assert.equal(promoted.progress['任务数'],3);
+ assert.equal(promoted.discussions.size,0);
+ assert.throws(()=>projectPlan(withRfc({...rfc,labels:[]}),native),/不属于目标父 Issue/);
+ assert.throws(()=>projectPlan(withRfc({...rfc,parent:{id:'other'}}),native),/不属于目标父 Issue/);
+ assert.throws(()=>projectPlan(withRfc({...rfc,repository:{...repo,isPrivate:true}}),native),/主仓公开讨论/);
+ assert.throws(()=>projectPlan(withRfc(),[...native,{node_id:rfc.id,number:rfc.number,html_url:rfc.url}]),/清单不一致/);
+});
+
+test('部署已有任务表后，另建 RFC 只读表，不改原任务表或进度',async()=>{
+ const api=mock(),original=projectPlan(fixture(),native),p=projectPlan(withRfc(),native);
+ await reconcile(api,cfg,original,{apply:true,checkpoint:planFingerprint(original)});
+ const saved=structuredClone(api.rowsDB.get('tblDemoTasks'));
+ const n=api.calls.length;
+ await reconcile(api,cfg,p,{checkpoint:planFingerprint(p)});
+ assert.equal(api.calls.length,n);
+ await reconcile(api,cfg,p,{apply:true,checkpoint:planFingerprint(p)});
+ assert.deepEqual(api.rowsDB.get('tblDemoTasks'),saved);
+ assert.equal(api.rowsDB.get(cfg.index)[1].fields['完成比例'],'0%');
+ assert.match(api.rowsDB.get(cfg.index)[1].fields['打开讨论 / RFC'].link,/table=tblDemoDiscussions$/);
+ assert.equal(api.rowsDB.get('tblDemoDiscussions')[0].fields['讨论标题'],rfc.title);
+ for(const role of api.roleDB.slice(0,2))assert.equal(role.table_rule_map[p.rfcTableName].perm,'read_only');
+ assert.equal(await matchedCheckpoint(api,cfg,p,planFingerprint(p)),true);
+ const index=api.rowsDB.get(cfg.index)[1].fields;
+ const link=index['打开讨论 / RFC'];
+ index['打开讨论 / RFC']=index['打开子 Issue 表'];
+ assert.equal(await matchedCheckpoint(api,cfg,p,planFingerprint(p)),false);
+ index['打开讨论 / RFC']=link;
+ const closed=projectPlan(withRfc({...rfc,completion:'completed'}),native);
+ assert.equal(await matchedCheckpoint(api,cfg,closed,planFingerprint(closed)),false);
+ await reconcile(api,cfg,closed,{apply:true,checkpoint:planFingerprint(closed)});
+ assert.equal(api.rowsDB.get('tblDemoDiscussions')[0].fields['讨论状态'],'已关闭');
+ assert.equal(api.rowsDB.get('tblDemoDiscussions').length,1);
+ await reconcile(api,cfg,original,{apply:true,checkpoint:planFingerprint(original)});
+ const old=api.rowsDB.get('tblDemoDiscussions')[0].fields;
+ assert.equal(old['讨论状态'],'已移出');
+ assert.equal(old['GitHub Issue'],null);
+ assert.equal(old['负责人'],null);
+ assert.equal(await matchedCheckpoint(api,cfg,original,planFingerprint(original)),true);
+});
+
+test('RFC 权限失败不能发布链接和新指纹，重试不重复建表或行',async()=>{
+ const api=mock(),p=projectPlan(withRfc(),native);
+ const patchRole=api.updateRole;
+ api.updateRole=async (id,patch)=>{
+   if(id==='rol_reader'&&Object.hasOwn(patch.table_rule_map,p.rfcTableName))throw Error('RFC role failed');
+   return patchRole(id,patch);
+ };
+ const hash=planFingerprint(p);
+ await assert.rejects(reconcile(api,cfg,p,{apply:true,checkpoint:hash}),/RFC role failed/);
+ assert.equal(api.rowsDB.get(cfg.index).length,1);
+ assert.equal(await matchedCheckpoint(api,cfg,p,hash),false);
+ api.updateRole=patchRole;
+ await reconcile(api,cfg,p,{apply:true,checkpoint:hash});
+ assert.equal(api.live.length,2);
+ assert.equal(api.rowsDB.get('tblDemoDiscussions').length,1);
+ assert.equal(await matchedCheckpoint(api,cfg,p,hash),true);
 });

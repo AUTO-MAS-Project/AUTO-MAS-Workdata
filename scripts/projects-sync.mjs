@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { collectPages, githubGraphql, snapshot } from './projects-preview.mjs';
+import { collectPages, githubGraphql, hasRfcLabel, snapshot } from './projects-preview.mjs';
 import { makeAPI } from './sync.mjs';
 
 const REPO = 'AUTO-MAS-Project/AUTO-MAS';
@@ -9,6 +9,9 @@ const PROJECT_URL = 'https://github.com/orgs/AUTO-MAS-Project/projects/';
 const TABLE = /^tbl[A-Za-z0-9]{5,}$/;
 const RECORD = /^rec[A-Za-z0-9]{3,}$/;
 const K = 'GitHub Project ID', LINK = 'GitHub Project', PARENT = '父 Issue';
+const RFC_LINK = '打开讨论 / RFC';
+const RFC_TITLE = '讨论标题', RFC_KEY = '讨论编号', RFC_STATUS = '讨论状态';
+const RFC_FIELDS = {[RFC_TITLE]:1,[RFC_KEY]:1,['GitHub Issue']:15,[RFC_STATUS]:1,'负责人':1,'Project 状态':1};
 const CHECKPOINT = 'Workdata 同步指纹';
 const CHILD = '打开子 Issue 表', TITLE = '派工名称', SW = '同步 GitHub';
 const TASK = '子任务', ISSUE = 'GitHub Issue（示例）', PR = 'GitHub PR（示例）';
@@ -48,14 +51,22 @@ function status(x, hasOwner) {
  throw new Stop('Issue 状态未知，未写入');
 }
 
+function ownerText(issue){
+ const owners=[...new Set(issue.assignees.map(a=>a.login.toLowerCase()))].sort();
+ check(owners.every(u=>/^[a-z0-9][a-z0-9-]{0,99}$/.test(u)), 'GitHub 负责人字段无效');
+ return owners.map(u=>'@'+u).join('、')||null;
+}
+
 export function projectPlan(source, nativeChildren, {apply=false, approvedPrivate=false}={}){
- const {project, tasks, summaryIssues} = source;
+ const {project, tasks: cards, summaryIssues} = source;
  check(project?.url===PROJECT_URL+project.number && project.closed===false &&
    typeof project.id==='string' && project.id && typeof project.title==='string' && project.title.trim() &&
    typeof project.public==='boolean','项目元数据不完整');
  check(!apply || project.public || approvedPrivate,'私有项目未确认可同步给飞书目标读者，未写入');
  check(summaryIssues.length===1 && issueOK(summaryIssues[0]),'现有结构图需要一个可验证的公开父 Issue');
  const parent=summaryIssues[0], parentText='#'+parent.number;
+ const rfc = cards.filter(i=>i.parent==null && hasRfcLabel(i));
+ const tasks = cards.filter(i=>!rfc.includes(i));
  check(tasks.length>0 && tasks.every(i=>issueOK(i)&&i.parent?.id===parent.id&&typeof i.title==='string'&&i.title.trim()),
    '项目包含不属于目标父 Issue 的任务，未写入');
  const native = new Set(nativeChildren.map(x=>typeof x.node_id==='string'&&x.html_url?.toLowerCase()===
@@ -64,14 +75,24 @@ export function projectPlan(source, nativeChildren, {apply=false, approvedPrivat
  check(!native.has(null)&&native.size===nativeChildren.length && native.size===tasks.length &&
    byId.size===tasks.length && new Set(byId.values()).size===tasks.length &&
    tasks.every(i=>native.has(i.id)), 'Project 与 GitHub 原生子 Issue 清单不一致，未写入');
+ const discussions=new Map();
+ for(const i of rfc){
+   check(issueOK(i) && !native.has(i.id) && !byId.has(i.id) &&
+     typeof i.title==='string' && i.title.trim() && !discussions.has('#'+i.number),
+     'RFC 不是可验证的主仓公开讨论，未写入');
+   const key='#'+i.number;
+   discussions.set(key,{[RFC_KEY]:key,[RFC_TITLE]:i.title,'GitHub Issue':link(key,i.url),
+     [RFC_STATUS]:{open:'讨论中',completed:'已关闭',cancelled:'已关闭', 'closed-unknown':'已关闭'}[i.completion],
+     '负责人':ownerText(i),'Project 状态':typeof i.boardStatus==='string'?i.boardStatus.trim()||null:null});
+   check(discussions.get(key)[RFC_STATUS],'RFC Issue 状态未知，未写入');
+ }
  const expected=new Map();
  for(const task of tasks) {
-   const owners=[...new Set(task.assignees.map(a=>a.login.toLowerCase()))].sort();
-   check(owners.every(u=>/^[a-z0-9][a-z0-9-]{0,99}$/.test(u)), 'GitHub 负责人字段无效');
+   const owners=ownerText(task);
    const prs=task.closedByPullRequestsReferences.filter(publicPR);
    const fields={
      [TASK]:'#'+task.number+' '+task.title, [PARENT]:parentText, [ISSUE]:link('#'+task.number,task.url),
-     [STATUS]:status(task.completion,owners.length>0), [OWNER]:owners.map(u=>'@'+u).join('、')||null,
+     [STATUS]:status(task.completion,Boolean(owners)), [OWNER]:owners,
      [DEP]:task.blockedBy.filter(d=>byId.has(d.id)).map(d=>byId.get(d.id)).sort((a,b)=>a-b).map(n=>'#'+n).join('、')||null,
      [PR]:prs.length===1?link('#'+prs[0].number,prs[0].url):null,
      '关联 PR 链接':prs.map(p=>p.url).sort().join('\n')||null,
@@ -82,7 +103,8 @@ export function projectPlan(source, nativeChildren, {apply=false, approvedPrivat
    expected.set(task.url.toLowerCase(),fields);
  }
  const done=tasks.filter(i=>i.completion==='completed').length;
- return {tableName:'GH Project '+project.number+' · '+digest(project.id), expected,
+ const tableName='GH Project '+project.number+' · '+digest(project.id);
+ return {tableName, expected, discussions, rfcTableName:tableName+' · 讨论 RFC',
    indexFields:{[K]:project.id,[TITLE]:project.title,[PARENT]:parentText,[LINK]:link('打开 GitHub Project',project.url)},
    progress:{'任务数':tasks.length,'完成数':done,'完成比例':Math.round(100*done/tasks.length)+'%'}};
 }
@@ -202,28 +224,34 @@ function unwrapRoleV3(v){
 
 export function planFingerprint(plan){
  // Hash the intended Feishu data, not GitHub timestamps or webhook payloads.
- const tasks=[...plan.expected].sort(([a],[b])=>a<b?-1:a>b?1:0);
- return createHash('sha256').update(JSON.stringify([1,plan.tableName,plan.indexFields,plan.progress,tasks])).digest('hex');
+ const sorted = rows => [...rows].sort(([a],[b])=>a<b?-1:a>b?1:0);
+ return createHash('sha256').update(JSON.stringify([2,plan.tableName,plan.indexFields,plan.progress,
+   sorted(plan.expected),sorted(plan.discussions)])).digest('hex');
 }
-const checkpointForTable=(checkpoint,table)=>createHash('sha256').update(checkpoint+':'+table).digest('hex');
+const checkpointForTable=(checkpoint,table,rfc=null)=>createHash('sha256').update(checkpoint+':'+table+':'+(rfc??'')).digest('hex');
 const MAX_CHECKPOINT_AGE_MS=26*60*60*1000;
 export async function matchedCheckpoint(api,cfg,plan,checkpoint){
  // The field need not exist yet. Any uncertainty falls back to full readback.
- const rows=await api.rows(cfg.index,[K,PARENT,CHILD,SW,CHECKPOINT]).catch(()=>null);
- if(!rows)return false;
- const matches=rows.filter(r=>str(r.fields?.[K])===plan.indexFields[K]||
-   str(r.fields?.[PARENT])===plan.indexFields[PARENT]);
- if(matches.length!==1)return false;
- const r=matches[0];
- if(!RECORD.test(r.record_id??'') || str(r.fields[K])!==plan.indexFields[K] ||
-   str(r.fields[PARENT])!==plan.indexFields[PARENT] || r.fields[SW]===true)return false;
- let table;
- try{table=binding(url(r.fields[CHILD]),cfg);}catch{return false;}
- if(!table)return false;
- const [fingerprint,stamp,extra]=str(r.fields[CHECKPOINT]).split(':');
- const age=Date.now()-Number(stamp);
- return extra===undefined && /^\d{13}$/.test(stamp??'') && age>=0 && age<MAX_CHECKPOINT_AGE_MS &&
-   fingerprint===checkpointForTable(checkpoint,table);
+ const names=[K,PARENT,CHILD,SW,CHECKPOINT];
+ async function lookup({includeRfc}){
+   const rows=await api.rows(cfg.index,includeRfc?[...names,RFC_LINK]:names).catch(()=>null);
+   if(!rows)return false;
+   const matches=rows.filter(r=>str(r.fields?.[K])===plan.indexFields[K]||
+     str(r.fields?.[PARENT])===plan.indexFields[PARENT]);
+   if(matches.length!==1)return false;
+   const r=matches[0];
+   if(!RECORD.test(r.record_id??'') || str(r.fields[K])!==plan.indexFields[K] ||
+     str(r.fields[PARENT])!==plan.indexFields[PARENT] || r.fields[SW]===true)return false;
+   let table,rfc;
+   try{table=binding(url(r.fields[CHILD]),cfg);rfc=binding(url(r.fields[RFC_LINK]),cfg);}catch{return false;}
+   if(!table || rfc===table || plan.discussions.size && !rfc)return false;
+   const [fingerprint,stamp,extra]=str(r.fields[CHECKPOINT]).split(':');
+   const age=Date.now()-Number(stamp);
+   return extra===undefined && /^\d{13}$/.test(stamp??'') && age>=0 && age<MAX_CHECKPOINT_AGE_MS &&
+     fingerprint===checkpointForTable(checkpoint,table,rfc);
+ }
+ if(!plan.discussions.size && await lookup({includeRfc:false}))return true;
+ return lookup({includeRfc:true});
 }
 
 export async function reconcile(api,cfg,plan,{apply=false,log=()=>{},checkpoint=null}={}){
@@ -232,7 +260,8 @@ export async function reconcile(api,cfg,plan,{apply=false,log=()=>{},checkpoint=
    check(!indexSchema.has(k)||indexSchema.get(k).type===t,'飞书项目索引字段类型不符');
    return indexSchema.has(k);
  });
- const available=Object.keys(INDEX).concat(optional.map(([k])=>k),
+ check(!indexSchema.has(RFC_LINK)||indexSchema.get(RFC_LINK).type===15,'RFC 索引字段类型不符');
+ const available=Object.keys(INDEX).concat(optional.map(([k])=>k),indexSchema.has(RFC_LINK)?[RFC_LINK]:[],
    Object.keys(plan.progress).filter(k=>indexSchema.get(k)?.type===(typeof plan.progress[k]==='number'?2:1)));
  const all=await api.rows(cfg.index,available);
  const targets=all.filter(r=>str(r.fields?.[K])===plan.indexFields[K]);
@@ -241,7 +270,22 @@ export async function reconcile(api,cfg,plan,{apply=false,log=()=>{},checkpoint=
  check(!target || RECORD.test(target.record_id)&&str(target.fields[PARENT])===plan.indexFields[PARENT]&&
    target.fields[SW]!==true,'目标索引与旧同步冲突，未写入');
  check(!all.some(r=>r!==target && str(r.fields?.[PARENT])===plan.indexFields[PARENT]),'同一父 Issue 已被其他批次占用');
- const tables=(await api.tables()).filter(t=>t.name===plan.tableName);
+ const catalog=await api.tables();
+ const tables=catalog.filter(t=>t.name===plan.tableName);
+ const rfcTables=catalog.filter(t=>t.name===plan.rfcTableName);
+ check(rfcTables.length<=1,'RFC 分表重复，未写入');
+ let rfcTable=rfcTables[0]?.table_id;
+ const rfcBound=binding(url(target?.fields[RFC_LINK]),cfg);
+ check(!rfcBound||rfcBound===rfcTable,'RFC 索引指向其他分表，未写入');
+ if(rfcTable)check(TABLE.test(rfcTable)&&rfcTable!==cfg.index &&
+   !all.some(r=>url(r.fields?.[CHILD]).includes('table='+rfcTable)||
+      r!==target&&url(r.fields?.[RFC_LINK]).includes('table='+rfcTable)),
+   'RFC 分表绑定冲突，未写入');
+ const inspectRfc=async id=>{
+   schema(await api.fields(id),RFC_FIELDS);
+   return discussionOps(await api.rows(id,Object.keys(RFC_FIELDS)),plan);
+ };
+ if(rfcTable)await inspectRfc(rfcTable);
  check(tables.length<=1,'项目分表重复，未写入');
  let table=tables[0]?.table_id;
  const bound=binding(url(target?.fields[CHILD]),cfg);
@@ -252,6 +296,7 @@ export async function reconcile(api,cfg,plan,{apply=false,log=()=>{},checkpoint=
  taskOps(existing,plan);
  const roles=await readSystemRoles(api);
  if(table)for(const role of roles)rolePatch(role,plan.tableName);
+ if(rfcTable)for(const role of roles)rolePatch(role,plan.rfcTableName);
  if(!apply){
    log(table&&roles.every(r=>rolePatch(r,plan.tableName)===null)?'编辑者和阅读者的分表只读配置均已回读。':'已核对编辑者和阅读者；正式运行时需配置项目分表只读。');
    return {write:false};
@@ -287,10 +332,31 @@ export async function reconcile(api,cfg,plan,{apply=false,log=()=>{},checkpoint=
  const confirmed=(await api.tables()).filter(t=>t.name===plan.tableName);
  check(confirmed.length===1 && confirmed[0].table_id===table,'飞书目标分表名或绑定已变化；不修改角色');
  await ensureSystemRoles(api,roles,plan.tableName,{newTable});
+ if(rfcTable || plan.discussions.size){
+   const rfcRoles=await readSystemRoles(api);
+   const newRfc=!rfcTable;
+   if(newRfc){
+     rfcTable=await api.createTable(plan.rfcTableName,
+       Object.entries(RFC_FIELDS).map(([k,t])=>field(k,t)),'讨论 / RFC');
+     check(TABLE.test(rfcTable??'') && rfcTable!==cfg.index && rfcTable!==table,
+       '飞书未确认新 RFC 分表；请先重跑预检');
+     check((await api.rows(rfcTable,Object.keys(RFC_FIELDS))).length===0,'新 RFC 分表非空，不覆盖已有记录');
+   }
+   const rfcOps=await inspectRfc(rfcTable);
+   for(const fields of rfcOps.create)await api.create(rfcTable,fields);
+   for(const [id,fields] of rfcOps.update)await api.update(rfcTable,id,fields);
+   const readback=await inspectRfc(rfcTable);
+   check(!readback.create.length&&!readback.update.length,'飞书 RFC 回读与计划不符；未更新索引');
+   const current=(await api.tables()).filter(t=>t.name===plan.rfcTableName);
+   check(current.length===1 && current[0].table_id===rfcTable,'飞书 RFC 分表绑定已变化；不修改角色');
+   await ensureSystemRoles(api,rfcRoles,plan.rfcTableName,{newTable:newRfc});
+   if(!indexSchema.has(RFC_LINK))await api.createField(cfg.index,field(RFC_LINK,15));
+ }
  for(const [k,t] of Object.entries(METADATA))if(!indexSchema.has(k))await api.createField(cfg.index,field(k,t));
  const desired={...plan.indexFields,[CHILD]:link('打开项目任务表','https://'+cfg.host+'/base/'+cfg.base+'?table='+table)};
  for(const k of Object.keys(plan.progress))if(available.includes(k))desired[k]=plan.progress[k];
- if(checkpoint)desired[CHECKPOINT]=checkpointForTable(checkpoint,table)+':'+Date.now();
+ if(rfcTable)desired[RFC_LINK]=link('打开讨论 / RFC','https://'+cfg.host+'/base/'+cfg.base+'?table='+rfcTable);
+ if(checkpoint)desired[CHECKPOINT]=checkpointForTable(checkpoint,table,rfcTable??null)+':'+Date.now();
  const patch=target?changed(target.fields,desired):desired;
  if(Object.keys(patch).length){
    if(target)await api.update(cfg.index,target.record_id,patch);
@@ -320,6 +386,23 @@ function taskOps(rows,plan){
    const diff=changed(r.fields,remaining.get(key));
    remaining.delete(key);
    if(Object.keys(diff).length)update.push([r.record_id,diff]);
+ }
+ return {create:[...remaining.values()],update};
+}
+function discussionOps(rows,plan){
+ const remaining=new Map(plan.discussions),seen=new Set(),ids=new Set(),update=[];
+ for(const r of rows){
+   const key=str(r.fields?.[RFC_KEY]), actualUrl=url(r.fields?.['GitHub Issue']);
+   check(RECORD.test(r.record_id??'')&&!ids.has(r.record_id)&&/^#[1-9]\d*$/.test(key)&&!seen.has(key) &&
+     (actualUrl ? actualUrl.toLowerCase()===('https://github.com/'+REPO+'/issues/'+key.slice(1)).toLowerCase()
+       : str(r.fields[RFC_STATUS])==='已移出'),
+     'RFC 分表存在异常或重复记录；不删除或覆盖');
+   ids.add(r.record_id);seen.add(key);
+   const desired=remaining.get(key)??{[RFC_TITLE]:'已移出 '+key,[RFC_KEY]:key,'GitHub Issue':null,
+     [RFC_STATUS]:'已移出','负责人':null,'Project 状态':null};
+   const patch=changed(r.fields,desired);
+   if(Object.keys(patch).length)update.push([r.record_id,patch]);
+   remaining.delete(key);
  }
  return {create:[...remaining.values()],update};
 }
@@ -390,8 +473,8 @@ export function feishu(cfg,fetcher=fetch){
    fields: t=>list(path+'/'+t+'/fields','飞书读取字段'),
    rows: (t,names)=>list(path+'/'+t+'/records/search','飞书读取记录',{field_names:names,automatic_fields:false}),
    async createField(t,f){await call(path+'/'+t+'/fields','飞书新增项目字段','POST',f);},
-   async createTable(name,fields){
-     const {data}=await call(path,'飞书新增项目分表','POST',{table:{name,default_view_name:'任务明细',fields}});
+   async createTable(name,fields,view='任务明细'){
+     const {data}=await call(path,'飞书新增项目分表','POST',{table:{name,default_view_name:view,fields}});
      return data?.table_id;
    },
    create:(t,f)=>record(t,'飞书新增记录','POST',f),
