@@ -103,15 +103,15 @@ test('targeted preview rejects missing, closed or invalid targets before reading
 });
 
 test('RFC 标签分页可核对，讨论不进入任务依赖环',async()=>{
- const P=issue('P'), A=issue('A',{parent:{id:'P'},deps:['R']}), R=issue('R',{deps:['A']});
+ const P=issue('P'), A=issue('A',{parent:{id:'P'},deps:['R','C']}), R=issue('R',{deps:['A']}), C=issue('C',{parent:{id:'R'},deps:['A']});
  R.labels=page([],'nextLabels');
  const out=await snapshot((q,v)=>{
   if(q.includes('organization('))return {organization:{login:'AUTO-MAS-Project',projectV2:project}};
-  if(q.includes('items('))return {node:{id:'P6',items:page(['P','A','R'].map(card))}};
+  if(q.includes('items('))return {node:{id:'P6',items:page(['P','A','R','C'].map(card))}};
   if(v.after)return {node:{id:'R',labels:page([{name:'RFC'}])}};
-  return {node:{P,A,R}[v.id]};
+  return {node:{P,A,R,C}[v.id]};
  },{expectedProject:'6'});
- assert.deepEqual(out[0].tasks.find(x=>x.id==='R').labels,[{name:'RFC'}]);
+ assert.deepEqual(out[0].issues.find(x=>x.id==='R').labels,[{name:'RFC'}]);
  assert.deepEqual(out[0].edges,[]);
- assert.deepEqual(out[0].external,[['R','A']]);
+ assert.deepEqual(out[0].external,[['R','A'],['C','A']]);
 });
