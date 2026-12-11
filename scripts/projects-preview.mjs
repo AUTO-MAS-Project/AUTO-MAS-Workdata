@@ -56,11 +56,26 @@ export function completion(issue){
  return 'closed-unknown';
 }
 export const hasRfcLabel = issue => issue.labels?.some(label => label?.name === 'RFC') === true;
+// A discussion subtree is rooted at a board Issue with no native parent
+// and an explicit RFC label, never a lookalike title or a labeled formal task.
+export function discussionMembership(issues){
+ const byId=new Map(issues.map(i=>[i.id,i]));
+ return card=>{
+   const seen=new Set();
+   for(let current=card;current;current=byId.get(current.parent?.id)){
+     if(current.parent==null&&hasRfcLabel(current))return true;
+     if(seen.has(current.id))break;
+     seen.add(current.id);
+   }
+   return false;
+ };
+}
 export function planGraph(issues){
  const byId=new Map(unique(issues,x=>x.id).map(x=>[x.id,x]));
  const parents=new Set(issues.map(x=>x.parent?.id).filter(x=>byId.has(x)));
  const tasks=issues.filter(x=>!parents.has(x.id));
- const graphTasks=tasks.filter(x=>x.parent || !hasRfcLabel(x));
+ const inDiscussion=discussionMembership(issues);
+ const graphTasks=tasks.filter(x=>!inDiscussion(x));
  const taskIds=new Set(graphTasks.map(x=>x.id)), visiting=new Set(), visited=new Set();
  const edges=[], external=[];
  for(const x of graphTasks)for(const y of x.blockedBy){
@@ -134,7 +149,7 @@ export async function snapshot(query,{expectedProject}={}){
      }
      issues.push({...x,...values,boardStatus:card.boardStatus?.name??null,completion:completion(x)});
    }
-   result.push({project,...planGraph(issues),draftCount:cards.filter(c=>c.content.__typename==='DraftIssue').length,standalonePRCount:cards.filter(c=>c.content.__typename==='PullRequest').length});
+   result.push({project,issues,...planGraph(issues),draftCount:cards.filter(c=>c.content.__typename==='DraftIssue').length,standalonePRCount:cards.filter(c=>c.content.__typename==='PullRequest').length});
  }
  return result;
 }
