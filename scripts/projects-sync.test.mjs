@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import {projectPlan,reconcile,feishu,planFingerprint,matchedCheckpoint} from './projects-sync.mjs';
+import {projectPlan,reconcile,feishu,planFingerprint,matchedCheckpoint,projectRoot} from './projects-sync.mjs';
 
 const repo={nameWithOwner:'AUTO-MAS-Project/AUTO-MAS',isPrivate:false};
 const baseURL='https://github.com/'+repo.nameWithOwner;
@@ -48,6 +48,13 @@ function mock(){
    async createField(t,f){calls.push('field');schemas.get(t).push(f);},
    async createTable(name,fields){calls.push('table');const id=name.endsWith('讨论 RFC')?'tblDemoDiscussions':'tblDemoTasks';live.push({name,table_id:id});
     schemas.set(id,fields);rows.set(id,[]);return id;},
+   async renameTable(id,name){
+     const t=live.find(x=>x.table_id===id);
+     for(const role of roles)if(Object.hasOwn(role.table_rule_map,t.name)){
+       role.table_rule_map[name]=role.table_rule_map[t.name];delete role.table_rule_map[t.name];
+     }
+     t.name=name;calls.push('rename:'+id);
+   },
    async create(t,f){calls.push(t===cfg.index?'index:add':'task:add');rows.get(t).push({record_id:'recMock'+(++count),fields:{...f}});},
    async update(t,id,f){calls.push(t===cfg.index?'index:update':'task:update');Object.assign(rows.get(t).find(r=>r.record_id===id).fields,f);},
  };
@@ -356,4 +363,53 @@ test('RFC 权限失败不能发布链接和新指纹，重试不重复建表或�
  assert.equal(api.live.length,2);
  assert.equal(api.rowsDB.get('tblDemoDiscussions').length,1);
  assert.equal(await matchedCheckpoint(api,cfg,p,hash),true);
+});
+
+test('Project #6 pins #2435 and keeps nested RFC cards out of tasks, dependencies and progress',()=>{
+ const formal={...parent,number:2435,url:baseURL+'/issues/2435'};
+ const work={...a,parent:formal,blockedBy:[{id:'I_2400'}]};
+ const discussionChild=issue(2400,'completed',{parent:{id:rfc.id}});
+ const leaf=issue(2401,'open',{parent:{id:discussionChild.id}});
+ const s={...fixture(),project:{...fixture().project,number:6,url:'https://github.com/orgs/AUTO-MAS-Project/projects/6'},
+   summaryIssues:[formal,rfc,discussionChild],tasks:[work,leaf],issues:[formal,work,rfc,discussionChild,leaf]};
+ assert.equal(projectRoot(s).number,2435);
+ const n=[{node_id:work.id,number:work.number,html_url:work.url}];
+ const p=projectPlan(s,n);
+ assert.deepEqual([...p.discussions.keys()],['#2534','#2400','#2401']);
+ assert.equal(p.expected.size,1);
+ assert.equal(p.expected.get(work.url.toLowerCase())['前置任务'],null);
+ assert.deepEqual(p.progress,{'任务数':1,'完成数':0,'完成比例':'0%'});
+ assert.throws(()=>projectPlan({...s,issues:[work,rfc,discussionChild]},n),/找不到单一/);
+ assert.throws(()=>projectPlan({...s,issues:[formal,work,discussionChild]},n),/不属于目标父 Issue/);
+ assert.throws(()=>projectPlan({...s,issues:[formal,work,rfc,{...discussionChild,repository:{...repo,isPrivate:true}}]},n),/主仓公开讨论/);
+});
+test('旧表原地缩名，索引 table ID 和只读规则不变，先预检不写',async()=>{
+ const api=mock(), p=projectPlan(withRfc(),native);
+ await reconcile(api,cfg,p,{apply:true});
+ for(const t of api.live)await api.renameTable(t.table_id,t.name===p.tableName?p.legacyTableName:p.legacyRfcTableName);
+ const links=structuredClone(api.rowsDB.get(cfg.index)[1]);
+ const before=api.calls.length;
+ await reconcile(api,cfg,p);
+ assert.equal(api.calls.length,before);
+ await reconcile(api,cfg,p,{apply:true});
+ assert.deepEqual(api.calls.slice(before),['rename:tblDemoTasks','rename:tblDemoDiscussions']);
+ assert.deepEqual(api.rowsDB.get(cfg.index)[1],links);
+ assert.deepEqual(api.live.map(t=>t.name),['GH Project 9','GH Project 9 · 讨论 RFC']);
+ for(const role of api.roleDB.slice(0,2))for(const t of api.live)assert.equal(role.table_rule_map[t.name].perm,'read_only');
+ const after=api.calls.length;
+ await reconcile(api,cfg,p,{apply:true});
+ assert.equal(api.calls.length,after);
+ api.live.push({name:p.legacyRfcTableName,table_id:'tblCollision'});
+ await assert.rejects(reconcile(api,cfg,p,{apply:true}),/RFC 分表重复/);
+ assert.equal(api.calls.length,after);
+});
+test('Feishu 重命名只 PATCH 指定 table ID 的 name',async()=>{
+ const hit=[];
+ const api=feishu({...cfg,appId:'cli_demo',appSecret:'synthetic'},async (url,req)=>{
+   hit.push([url,req.method,req.body]);
+   return new Response(JSON.stringify({code:0}));
+ });
+ await api.renameTable('tblDemoDiscussions','GH Project 6 · 讨论 RFC');
+ assert.deepEqual(hit,[['https://open.feishu.cn/open-apis/bitable/v1/apps/'+cfg.base+'/tables/tblDemoDiscussions','PATCH',
+   '{"name":"GH Project 6 · 讨论 RFC"}']]);
 });
