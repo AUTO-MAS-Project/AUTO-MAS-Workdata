@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { collectPages, githubGraphql, hasRfcLabel, snapshot } from './projects-preview.mjs';
+import { collectPages, discussionMembership, githubGraphql, hasRfcLabel, snapshot } from './projects-preview.mjs';
 import { makeAPI } from './sync.mjs';
 
 const REPO = 'AUTO-MAS-Project/AUTO-MAS';
@@ -57,16 +57,26 @@ function ownerText(issue){
  return owners.map(u=>'@'+u).join('、')||null;
 }
 
+export function projectRoot(source){
+ const cards=source.issues??[...source.summaryIssues,...source.tasks];
+ const candidates=source.project?.number===6
+   ? cards.filter(i=>i.number===2435 && issueOK(i))
+   : source.summaryIssues.filter(i=>!(i.parent==null&&hasRfcLabel(i)));
+ check(candidates.length===1 && issueOK(candidates[0]),'找不到单一公开父 Issue；未写入');
+ return candidates[0];
+}
+
 export function projectPlan(source, nativeChildren, {apply=false, approvedPrivate=false}={}){
- const {project, tasks: cards, summaryIssues} = source;
+ const {project} = source;
  check(project?.url===PROJECT_URL+project.number && project.closed===false &&
    typeof project.id==='string' && project.id && typeof project.title==='string' && project.title.trim() &&
    typeof project.public==='boolean','项目元数据不完整');
  check(!apply || project.public || approvedPrivate,'私有项目未确认可同步给飞书目标读者，未写入');
- check(summaryIssues.length===1 && issueOK(summaryIssues[0]),'现有结构图需要一个可验证的公开父 Issue');
- const parent=summaryIssues[0], parentText='#'+parent.number;
- const rfc = cards.filter(i=>i.parent==null && hasRfcLabel(i));
- const tasks = cards.filter(i=>!rfc.includes(i));
+ const parent=projectRoot(source), parentText='#'+parent.number;
+ const cards=(source.issues??[...source.summaryIssues,...source.tasks]).filter(i=>i.id!==parent.id);
+ check(new Set(cards.map(i=>i.id)).size===cards.length,'Project 卡片标识重复，未写入');
+ const rfc=cards.filter(discussionMembership(cards));
+ const tasks=cards.filter(i=>!rfc.includes(i));
  check(tasks.length>0 && tasks.every(i=>issueOK(i)&&i.parent?.id===parent.id&&typeof i.title==='string'&&i.title.trim()),
    '项目包含不属于目标父 Issue 的任务，未写入');
  const native = new Set(nativeChildren.map(x=>typeof x.node_id==='string'&&x.html_url?.toLowerCase()===
@@ -103,8 +113,10 @@ export function projectPlan(source, nativeChildren, {apply=false, approvedPrivat
    expected.set(task.url.toLowerCase(),fields);
  }
  const done=tasks.filter(i=>i.completion==='completed').length;
- const tableName='GH Project '+project.number+' · '+digest(project.id);
- return {tableName, expected, discussions, rfcTableName:tableName+' · 讨论 RFC',
+ const tableName='GH Project '+project.number;
+ const legacyTableName=tableName+' · '+digest(project.id);
+ return {tableName,legacyTableName, expected, discussions,
+   rfcTableName:tableName+' · 讨论 RFC',legacyRfcTableName:legacyTableName+' · 讨论 RFC',
    indexFields:{[K]:project.id,[TITLE]:project.title,[PARENT]:parentText,[LINK]:link('打开 GitHub Project',project.url)},
    progress:{'任务数':tasks.length,'完成数':done,'完成比例':Math.round(100*done/tasks.length)+'%'}};
 }
@@ -271,8 +283,8 @@ export async function reconcile(api,cfg,plan,{apply=false,log=()=>{},checkpoint=
    target.fields[SW]!==true,'目标索引与旧同步冲突，未写入');
  check(!all.some(r=>r!==target && str(r.fields?.[PARENT])===plan.indexFields[PARENT]),'同一父 Issue 已被其他批次占用');
  const catalog=await api.tables();
- const tables=catalog.filter(t=>t.name===plan.tableName);
- const rfcTables=catalog.filter(t=>t.name===plan.rfcTableName);
+ const tables=catalog.filter(t=>[plan.tableName,plan.legacyTableName].includes(t.name));
+ const rfcTables=catalog.filter(t=>[plan.rfcTableName,plan.legacyRfcTableName].includes(t.name));
  check(rfcTables.length<=1,'RFC 分表重复，未写入');
  let rfcTable=rfcTables[0]?.table_id;
  const rfcBound=binding(url(target?.fields[RFC_LINK]),cfg);
@@ -294,11 +306,12 @@ export async function reconcile(api,cfg,plan,{apply=false,log=()=>{},checkpoint=
  if(table)check(!all.some(r=>r!==target&&url(r.fields?.[CHILD]).includes('table='+table)), '目标分表已绑定另一批次');
  const existing = table ? await readTable(api,table) : [];
  taskOps(existing,plan);
- const roles=await readSystemRoles(api);
- if(table)for(const role of roles)rolePatch(role,plan.tableName);
- if(rfcTable)for(const role of roles)rolePatch(role,plan.rfcTableName);
+ const actualName=tables[0]?.name, actualRfcName=rfcTables[0]?.name;
+ let roles=await readSystemRoles(api);
+ if(table)for(const role of roles)rolePatch(role,actualName);
+ if(rfcTable)for(const role of roles)rolePatch(role,actualRfcName);
  if(!apply){
-   log(table&&roles.every(r=>rolePatch(r,plan.tableName)===null)?'编辑者和阅读者的分表只读配置均已回读。':'已核对编辑者和阅读者；正式运行时需配置项目分表只读。');
+   log(table&&roles.every(r=>rolePatch(r,actualName)===null)?'编辑者和阅读者的分表只读配置均已回读。':'已核对编辑者和阅读者；正式运行时需配置项目分表只读。');
    return {write:false};
  }
  // Invalidate before any target write, including a scheduled repair. Without
@@ -316,6 +329,30 @@ export async function reconcile(api,cfg,plan,{apply=false,log=()=>{},checkpoint=
      }
    }
  }
+ // Preserve the bound table ID and confirm original read-only rules after rename.
+ async function renameExisting(id,oldName,newName){
+   if(!id||oldName===newName)return;
+   const before=await api.tables();
+   check(before.filter(t=>t.name===oldName || t.name===newName).length===1 &&
+     before.some(t=>t.table_id===id && t.name===oldName),'改名前发现分表绑定冲突');
+   const prior=await readSystemRoles(api);
+   for(const role of prior)rolePatch(role,oldName);
+   await api.renameTable(id,newName);
+   const after=await api.tables();
+   check(after.filter(t=>t.name===oldName || t.name===newName).length===1 &&
+     after.some(t=>t.table_id===id && t.name===newName),'飞书未确认原分表重命名');
+   const latest=await readSystemRoles(api);
+   check(latest.every((r,i)=>{
+     const p=prior[i];
+     const other=x=>withoutTarget(withoutTarget(x,oldName),newName);
+     return isDeepStrictEqual(other(p),other(r)) &&
+       (rolePatch(p,oldName)!==null || rolePatch(r,newName)===null);
+   }),'分表改名后原有只读权限未确认；停止写入');
+ }
+ await renameExisting(table,actualName,plan.tableName);
+ await renameExisting(rfcTable,actualRfcName,plan.rfcTableName);
+ if((table&&actualName!==plan.tableName)||(rfcTable&&actualRfcName!==plan.rfcTableName))
+   roles=await readSystemRoles(api);
  const newTable=!table;
  if(!table){
    table=await api.createTable(plan.tableName,Object.entries({...ROW,...STATE_COLUMNS}).map(([k,t])=>field(k,t)));
@@ -421,7 +458,7 @@ export function feishu(cfg,fetcher=fetch){
      redirect:'error',signal:AbortSignal.timeout(15000)}).catch(()=>null);
    check(res,label+'请求失败或超时');
    const d=await res.json().catch(()=>null);
-   const knownScopes=new Set(['base:table:read','base:table:create','base:field:read','base:field:create','base:record:retrieve','base:record:create','base:record:update','base:record:read','base:role:read','base:role:update','bitable:app','bitable:app:readonly']);
+   const knownScopes=new Set(['base:table:read','base:table:create','base:table:update','base:field:read','base:field:create','base:record:retrieve','base:record:create','base:record:update','base:record:read','base:role:read','base:role:update','bitable:app','bitable:app:readonly']);
    const violations=d?.error?.permission_violations;
    const scopes=d?.code===99991672&&Array.isArray(violations)
      ? [...new Set(violations.filter(v=>v?.type==='action_scope_required'&&knownScopes.has(v.subject)).map(v=>v.subject))].sort() : [];
@@ -477,6 +514,7 @@ export function feishu(cfg,fetcher=fetch){
      const {data}=await call(path,'飞书新增项目分表','POST',{table:{name,default_view_name:view,fields}});
      return data?.table_id;
    },
+   async renameTable(t,name){await call(path+'/'+t,'飞书重命名项目分表','PATCH',{name});},
    create:(t,f)=>record(t,'飞书新增记录','POST',f),
    update:(t,id,f)=>record(t,'飞书更新记录','PUT',f,id),
  };
@@ -496,10 +534,10 @@ export async function run(env=process.env,log=console.log){
    appId:env.FEISHU_APP_ID,appSecret:env.FEISHU_APP_SECRET,githubToken:env.GH_PROJECTS_READ_TOKEN};
  const sources=await snapshot(githubGraphql(cfg.githubToken),{expectedProject})
    .catch(()=>{throw new Stop('GitHub 项目快照读取失败；未写入');});
- const s=sources[0];
- check(sources.length===1&&s.summaryIssues.length===1&&issueOK(s.summaryIssues[0]),'找不到单一公开父 Issue；未写入');
- verifyAutoScope(automatic,expectedProject,s.summaryIssues[0].number);
- const nativeChildren=await makeAPI(cfg).children(REPO,s.summaryIssues[0].number)
+ check(sources.length===1,'找不到唯一 Project；未写入');
+ const s=sources[0], parent=projectRoot(s);
+ verifyAutoScope(automatic,expectedProject,parent.number);
+ const nativeChildren=await makeAPI(cfg).children(REPO,parent.number)
    .catch(()=>{throw new Stop('GitHub 原生子 Issue 无法核对；未写入');});
  const p=projectPlan(s,nativeChildren,{apply,approvedPrivate});
  const api=feishu(cfg);
